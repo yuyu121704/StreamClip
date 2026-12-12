@@ -1,0 +1,52 @@
+name: Windows checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      LIVECLIP_TEST_ONLY_PWSH7: '1'
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Prepare media tools and offline test paths
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          Invoke-WebRequest 'https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '6f58ce889f59c311410f7d2b18895b33c03456463486f3b1ebc93d97a0f54541') { throw 'FFmpeg checksum mismatch' }
+          $media = Join-Path $env:RUNNER_TEMP 'media-tools'
+          Expand-Archive -LiteralPath $archive -DestinationPath $media
+          $ffmpeg = Get-ChildItem -LiteralPath $media -Recurse -Filter ffmpeg.exe -File -ErrorAction Stop | Select-Object -First 1
+          if (-not $ffmpeg -or -not (Test-Path (Join-Path $ffmpeg.DirectoryName 'ffprobe.exe'))) { throw 'Media tools are missing' }
+          $ffmpeg.DirectoryName >> $env:GITHUB_PATH
+          "LIVECLIP_TEST_FFMPEG=$($ffmpeg.FullName)" >> $env:GITHUB_ENV
+          "LIVECLIP_TEST_POWERSHELL=$((Get-Process -Id $PID).Path)" >> $env:GITHUB_ENV
+          "LIVECLIP_UI_TEST_OUTPUT=$env:RUNNER_TEMP/ui-check" >> $env:GITHUB_ENV
+      - name: Lint Python
+        run: python -m ruff check .
+      - name: Type-check migrated modules
+        run: python -m mypy
+      - name: Check release files
+        run: python release_check.py
+      - name: Run offline unit and service checks
+        run: |
+          python -m pytest -q -m unit -n 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q -m "integration or media"

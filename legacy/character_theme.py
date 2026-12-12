@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from quick_theme import motion_enabled
 from tkinter import Canvas, font as tkfont
 
 from PIL import Image, ImageChops, ImageDraw, ImageTk
@@ -19,7 +20,7 @@ UI_COLORS = {
     "selectbg": "#D9E8ED", "selectfg": "#304D65", "border": "#879BAC",
     "inputfg": "#34445F", "inputbg": "#FCFDFE", "active": "#DCEBE9",
 }
-ASSET_DIR = Path(__file__).resolve().parent / "assets" / "ui"
+ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "ui"
 SURFACE = "#F6F8FC"
 HEADER = "#F2F5FA"
 RAIL = "#E3EFEC"
@@ -28,14 +29,6 @@ STRIPE = "#EDF2F8"
 MUTED = "#52657C"
 DISABLED_BG = "#E4EAF1"
 DISABLED_FG = "#596A7E"
-
-
-def motion_enabled() -> bool:
-    """Read Windows' client-area animation preference; never change it."""
-    if os.name != "nt":
-        return False
-    enabled = ctypes.c_int()
-    return bool(ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0) and enabled.value)
 
 
 def native_window_drag(event):

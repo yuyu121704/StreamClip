@@ -1,3 +1,5 @@
 # Preserve the upstream license verbatim, including its final blank line.
 licenses/hikami-go-LICENSE -text -whitespace
+licenses/*onnx*.txt -text -whitespace
+tools/moss-runtime/*.patch text eol=lf whitespace=-blank-at-eol
 LICENSE -text -whitespace

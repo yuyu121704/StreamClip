@@ -5,10 +5,14 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
+import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 
 import app
+from streamclip import common as credential_store
 
 
 def legacy_cookie(value):
@@ -16,12 +20,25 @@ def legacy_cookie(value):
     plain, nonce, key = value.encode("utf-8"), bytes(range(16)), app._local_secret_key()
     stream = b"".join(hashlib.sha256(key + nonce + i.to_bytes(4, "big")).digest()
                       for i in range((len(plain) + 31) // 32))
-    cipher = bytes(a ^ b for a, b in zip(plain, stream))
+    cipher = bytes(a ^ b for a, b in zip(plain, stream, strict=False))
     tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()[:16]
     return "v1:" + base64.urlsafe_b64encode(nonce + cipher + tag).decode("ascii")
 
 
 def run():
+    with tempfile.TemporaryDirectory(prefix="streamclip-event-") as folder:
+        events = app.queue.Queue()
+        db = app.Database(Path(folder) / "events.db")
+        service = app.RecorderService(app.Settings(base_dir=folder), db, events)
+        try:
+            with patch.object(app.logging, "log") as log:
+                service.emit("warning", "错误 SESSDATA=secret-cookie; bili_jct=secret-csrf&api_key=secret-key")
+            message = events.get_nowait()["message"]
+            assert message == log.call_args.args[1] and "错误" in message
+            assert all(secret not in message for secret in ("secret-cookie", "secret-csrf", "secret-key"))
+        finally:
+            service.stop()
+            db.close()
     secret = "offline-private-value"
     protected = app.encrypt_secret(secret)
     assert protected.startswith("dpapi:") and secret not in protected
@@ -32,10 +49,42 @@ def run():
     data = bytearray(base64.b64decode(protected[6:]))
     data[-1] ^= 1
     assert app.decrypt_cookie("dpapi:" + base64.b64encode(data).decode("ascii")) == ""
-    with patch.object(app, "_local_secret_key", side_effect=AssertionError("legacy key used for new data")):
+    with patch.object(credential_store, "_local_secret_key", side_effect=AssertionError("legacy key used for new data")):
         assert app.decrypt_cookie(app.encrypt_secret(secret)) == secret
     with tempfile.TemporaryDirectory(prefix="streamclip-secrets-") as folder:
         root = Path(folder)
+        scratch = root / "tmp"
+        scratch.mkdir()
+        stale, keep = scratch / "liveclip-cookie-abandoned.txt", scratch / "other.txt"
+        stale.write_text("abandoned test value")
+        keep.write_text("keep")
+        downloader = app.ReplayDownloader(app.Settings(base_dir=folder))
+        assert not stale.exists() and keep.read_text() == "keep"
+        with downloader._cookie_file("SESSDATA=offline-test") as active:
+            assert active.parent == scratch and "offline-test" in active.read_text()
+            cleanup = "import app,sys; app.ReplayDownloader(app.Settings(base_dir=sys.argv[1]))"
+            if getattr(sys, "frozen", False):
+                # A packaged app is not a Python interpreter. Real lock sharing
+                # still applies to separate file opens within this process.
+                app.ReplayDownloader(app.Settings(base_dir=folder))
+            else:
+                subprocess.run([sys.executable, "-B", "-c", cleanup, folder], check=True, timeout=20)
+            assert active.is_file(), "a second process removed an active cookie"
+            with active.open("a", encoding="utf-8") as downloader_writer:
+                downloader_writer.write("# yt-dlp saves its cookie jar on exit\n")
+            acl_file = root / "acl.txt"
+            subprocess.run(["icacls.exe", str(active), "/save", str(acl_file)], check=True, capture_output=True)
+            user = subprocess.check_output(["whoami.exe", "/user", "/fo", "csv", "/nh"])
+            sid = re.search(rb"S-1-(?:\d+-)*\d+", user).group().decode()
+            assert acl_file.read_bytes().decode("utf-16-le").splitlines()[-1] == f"D:P(A;;FA;;;{sid})"
+        assert not active.exists() and list(scratch.iterdir()) == [keep]
+        if not getattr(sys, "frozen", False):
+            crash = (cleanup + "\nwith app.ReplayDownloader(app.Settings(base_dir=sys.argv[1]))._cookie_file('SESSDATA=offline') as f:"
+                     "\n import os; os._exit(0)")
+            subprocess.run([sys.executable, "-B", "-c", crash, folder], check=True, timeout=20)
+            assert len(list(scratch.glob("liveclip-cookie-*.txt"))) == 1
+            app.ReplayDownloader(app.Settings(base_dir=folder))
+            assert list(scratch.iterdir()) == [keep]
         path = root / "config.json"
         values = {name: "offline-" + name for name in app.SECRET_SETTING_FIELDS}
         legacy = dict(values, base_dir=folder, settings_version=11, publish_visibility="self",
@@ -51,7 +100,7 @@ def run():
         original = path.read_bytes()
         assert app.Settings.load(path).llm_api_key == values["llm_api_key"]
         assert path.read_bytes() == original, "already migrated files must not be rewritten on read"
-        with patch.object(app, "_dpapi", side_effect=OSError("unavailable")):
+        with patch.object(credential_store, "_dpapi", side_effect=OSError("unavailable")):
             try:
                 loaded.save(path)
             except OSError:
@@ -81,13 +130,22 @@ def run():
         db = app.Database(db_path)
         account_id = db.upsert_cookie_account("legacy", "SESSDATA=offline-cookie; bili_jct=test", "download")
         old = legacy_cookie("SESSDATA=offline-cookie; bili_jct=test")
+        legacy_settings = root / "legacy-settings.json"
+        legacy_settings.write_text(json.dumps({"bili_cookie_ciphertext": old, "unknown_key": 17}), encoding="utf-8")
+        with patch.object(app.logging, "warning") as logged:
+            legacy_login = app.Settings.load(legacy_settings)
+            assert legacy_login.bili_cookie == "SESSDATA=offline-cookie; bili_jct=test"
+            logged.assert_called_once()
+            assert "v1" in str(logged.call_args) and old not in str(logged.call_args) and legacy_login.bili_cookie not in str(logged.call_args)
+        new_values = json.loads(legacy_settings.read_text(encoding="utf-8"))
+        assert new_values["unknown_key"] == 17 and new_values["bili_cookie_ciphertext"].startswith("dpapi:")
         assert app.decrypt_cookie(old) == "SESSDATA=offline-cookie; bili_jct=test"
         broken_id = db.upsert_cookie_account("unreadable", "test")
         with db._connect() as connection:
             connection.execute("UPDATE cookie_accounts SET cookie_ciphertext=? WHERE id=?", (old, account_id))
             connection.execute("UPDATE cookie_accounts SET cookie_ciphertext='v1:broken' WHERE id=?", (broken_id,))
             before = dict(connection.execute("SELECT * FROM cookie_accounts WHERE id=?", (account_id,)).fetchone())
-        with patch.object(app, "_dpapi", side_effect=OSError("unavailable")):
+        with patch.object(credential_store, "_dpapi", side_effect=OSError("unavailable")):
             try:
                 app.Database(db_path)
             except OSError:

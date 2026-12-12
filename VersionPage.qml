@@ -127,7 +127,11 @@ ColumnLayout {
         delegate: Item {
             id: releaseRow
             required property var modelData
+            required property int index
             property bool expanded: false
+            readonly property string versionLabel: modelData.legacy && !expanded
+                                                   ? "早期版本 #" + (history.count - index)
+                                                   : "v" + modelData.version
             width: history.width - 14
             implicitHeight: releaseContent.implicitHeight + 28
             ColumnLayout {
@@ -139,7 +143,7 @@ ColumnLayout {
                 spacing: 6
                 RowLayout {
                     Layout.fillWidth: true
-                    Label { text: "v" + releaseRow.modelData.version; font.weight: Font.DemiBold }
+                    Label { text: releaseRow.versionLabel; font.weight: Font.DemiBold }
                     Label {
                         text: releaseRow.modelData.current ? "当前版本" : releaseRow.modelData.version === versions.info.latestVersion ? "最新正式版" : ""
                         visible: !!text

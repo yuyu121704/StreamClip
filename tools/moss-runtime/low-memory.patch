@@ -1,0 +1,445 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -369,7 +369,7 @@
+ # libtranscribe follow this single switch. Symbol visibility is already hidden
+ # by default (set above), so a shared lib exports only the TRANSCRIBE_API
+ # surface.
+-set(BUILD_SHARED_LIBS ${TRANSCRIBE_BUILD_SHARED} CACHE BOOL "" FORCE)
++set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+ 
+ # Dynamic backend modules (see the option's comment above). ggml requires
+ # shared libs for GGML_BACKEND_DL, so gate it on TRANSCRIBE_BUILD_SHARED
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -10,7 +10,7 @@
+ # them at runtime via the ggml device registry; no per-backend compile
+ # defs are needed on libtranscribe itself.
+ 
+-add_library(transcribe
++add_library(transcribe SHARED
+     transcribe.cpp
+     transcribe-asr.cpp
+     transcribe-diarize.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2407,7 +2407,9 @@
+     sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+ 
+-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
++    // StreamClip: the single serial CPU backend never creates cross-backend copies.
++    const size_t ggml_sched_max_splits =
++        n_backends == 1 && !parallel && !backends[0]->iface.graph_optimize ? 1 : graph_size;
+     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+     sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
+     sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
+--- a/src/arch/moss/decoder.cpp
++++ b/src/arch/moss/decoder.cpp
+@@ -13,10 +13,24 @@
+ #include "transcribe-log.h"
+ 
+ #include <cstdio>
++#include <algorithm>
+ 
+ namespace transcribe::moss {
+ 
+ namespace {
++
++// Keep the tied vocabulary head within the same CPU weight budget as
++// transformer blocks. Splitting output rows preserves each dot product.
++ggml_tensor * vocab_logits(ggml_context * ctx, ggml_tensor * weight, ggml_tensor * x) {
++    ggml_tensor * out = nullptr;
++    for (int64_t i = 0; i < weight->ne[1]; i += 32768) {
++        const int64_t n = std::min<int64_t>(32768, weight->ne[1] - i);
++        auto * part = ggml_view_2d(ctx, weight, weight->ne[0], n, weight->nb[1], i * weight->nb[1]);
++        auto * y = ggml_mul_mat(ctx, part, x);
++        out = out ? ggml_concat(ctx, out, y, 0) : y;
++    }
++    return out;
++}
+ 
+ ggml_tensor * named(ggml_tensor * t, const char * name) {
+     if (t != nullptr && name != nullptr) {
+@@ -152,7 +166,7 @@
+         last_x = ggml_cont(ctx, last_x);
+     }
+ 
+-    ggml_tensor * logits = ggml_mul_mat(ctx, weights.dec_embed.token_w, last_x);
++    ggml_tensor * logits = vocab_logits(ctx, weights.dec_embed.token_w, last_x);
+     logits               = ggml_reshape_1d(ctx, logits, vocab);
+     named(logits, "dec.logits_raw");
+     pb.dumps.logits_raw = logits;
+@@ -259,7 +273,7 @@
+                                             ggml_element_size(x) * hidden * static_cast<size_t>(T_chunk - 1));
+         last_x               = ggml_cont(ctx, last_x);
+ 
+-        ggml_tensor * logits = ggml_mul_mat(ctx, weights.dec_embed.token_w, last_x);
++        ggml_tensor * logits = vocab_logits(ctx, weights.dec_embed.token_w, last_x);
+         logits               = ggml_reshape_1d(ctx, logits, vocab);
+         named(logits, "dec.logits_raw");
+         transcribe::debug::mark_tensor_for_dump(logits);
+@@ -318,7 +332,7 @@
+                                   sb.mask_in, sb.position_in, sb.kv_idx_in, use_flash);
+     }
+     x                    = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps), weights.dec_final.norm_w);
+-    ggml_tensor * logits = ggml_mul_mat(ctx, weights.dec_embed.token_w, x);
++    ggml_tensor * logits = vocab_logits(ctx, weights.dec_embed.token_w, x);
+     logits               = ggml_reshape_1d(ctx, logits, vocab);
+     ggml_set_name(logits, "step.logits");
+     sb.logits = logits;
+@@ -404,7 +418,7 @@
+     ggml_tensor * x_last = ggml_get_rows(ctx, x, pb.last_idx_in);
+     x_last               = ggml_reshape_2d(ctx, x_last, hidden, B);
+     x_last               = ggml_mul(ctx, ggml_rms_norm(ctx, x_last, rms_eps), weights.dec_final.norm_w);
+-    ggml_tensor * logits = ggml_mul_mat(ctx, weights.dec_embed.token_w, x_last);
++    ggml_tensor * logits = vocab_logits(ctx, weights.dec_embed.token_w, x_last);
+     logits               = ggml_reshape_2d(ctx, logits, vocab, B);
+     ggml_set_name(logits, "prefill.logits");
+     pb.logits = logits;
+@@ -469,7 +483,7 @@
+         }
+     }
+     x                    = ggml_mul(ctx, ggml_rms_norm(ctx, x, rms_eps), weights.dec_final.norm_w);
+-    ggml_tensor * logits = ggml_mul_mat(ctx, weights.dec_embed.token_w, x);
++    ggml_tensor * logits = vocab_logits(ctx, weights.dec_embed.token_w, x);
+     logits               = ggml_reshape_2d(ctx, logits, vocab, B);
+     ggml_set_name(logits, "step.logits");
+     sb.logits = logits;
+--- a/src/arch/moss/model.cpp
++++ b/src/arch/moss/model.cpp
+@@ -10,6 +10,7 @@
+ #include "diarize.h"
+ #include "encoder.h"
+ #include "ggml-backend.h"
++#include "ggml-cpu.h"
+ #include "ggml.h"
+ #include "gguf.h"
+ #include "moss.h"
+@@ -481,15 +482,7 @@
+     cc->decoder_use_flash = true;
+     transcribe::flash::apply_env_overrides(cc->encoder_use_flash, cc->decoder_use_flash);
+ 
+-    auto * cm = static_cast<MossModel *>(model);
+-    {
+-        ggml_type kv_type = (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+-        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, /*n_ctx=*/2048, cm->hparams.dec_n_kv_heads,
+-                                            cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type)) {
+-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss init_context: KV cache allocation failed");
+-            return TRANSCRIBE_ERR_OOM;
+-        }
+-    }
++    // StreamClip: run() allocates a right-sized KV cache after prompt tokenization.
+     *out_ctx = cc.release();
+     return TRANSCRIBE_OK;
+ }
+@@ -590,7 +583,7 @@
+         transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
+ 
+         const int64_t t_enc0 = ggml_time_us();
+-        if (ggml_backend_sched_graph_compute(cc->sched, eb.graph) != GGML_STATUS_SUCCESS) {
++        if (cm->weight_storage.compute_cpu(cc->sched, eb.graph) != GGML_STATUS_SUCCESS) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss encode: encoder graph compute failed");
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+@@ -649,7 +642,7 @@
+     ggml_backend_tensor_set(ab.in, concat_trim.data(), 0, concat_trim.size() * sizeof(float));
+     transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
+     const int64_t t_enc1 = ggml_time_us();
+-    if (ggml_backend_sched_graph_compute(cc->sched, ab.graph) != GGML_STATUS_SUCCESS) {
++    if (cm->weight_storage.compute_cpu(cc->sched, ab.graph) != GGML_STATUS_SUCCESS) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss encode: adaptor graph compute failed");
+         return TRANSCRIBE_ERR_BACKEND;
+     }
+@@ -739,7 +732,7 @@
+         ggml_backend_tensor_set(pb.mask_in, mask.data(), 0,
+                                 static_cast<size_t>(max_n_kv) * T_chunk * sizeof(ggml_fp16_t));
+ 
+-        if (ggml_backend_sched_graph_compute(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
++        if (cm->weight_storage.compute_cpu(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss prefill: chunk %d/%d compute failed", c + 1, n_chunks);
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+@@ -826,6 +819,7 @@
+     if (cm == nullptr || cm->plan.scheduler_list.empty() || !cm->mel.has_value()) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
++    std::lock_guard<std::recursive_mutex> stage_lock(cm->stage_mutex);
+     if (cc->poll_abort()) {
+         return TRANSCRIBE_ERR_ABORTED;
+     }
+@@ -843,7 +837,21 @@
+         ggml_backend_sched_set_eval_callback(cc->sched, op_prof_eval_cb, &enc_prof);
+     }
+ 
+-    // Encoder.
++    if (cm->plan.primary_kind != BackendKind::Cpu) return TRANSCRIBE_ERR_BACKEND;
++    // Each CPU graph contains several subgraphs. Reuse workers throughout a run.
++    auto pool_params = ggml_threadpool_params_default(cc->n_threads > 0 ? cc->n_threads : 4);
++    pool_params.poll = 1;
++    auto * pool = ggml_threadpool_new(&pool_params);
++    if (!pool) return TRANSCRIBE_ERR_OOM;
++    struct Workers {
++        ggml_backend_t backend;
++        ggml_threadpool_t pool;
++        ~Workers() {
++            ggml_backend_cpu_set_threadpool(backend, nullptr);
++            ggml_threadpool_free(pool);
++        }
++    } workers{cm->plan.primary, pool};
++    ggml_backend_cpu_set_threadpool(cm->plan.primary, pool);
+     int T_enc = 0;
+     if (const transcribe_status st =
+             encode_one(cc, cm, pcm, n_samples, /*dumps=*/true, cc->enc_host, T_enc, cc->t_mel_us, cc->t_encode_us);
+@@ -892,11 +900,8 @@
+     // Above the plain audio-token count: the transcript carries [start]/[Sxx]/[end] markers.
+     const int gen_budget = transcribe::pick_decode_budget(2 * T_enc + 128, k_max_new, T_prompt, ceiling);
+ 
+-    // KV cache (grow-to-fit, clamped to ceiling). Short inputs retain the old
+-    // 1K/2K/4K buckets; longer ones grow in 4K steps so crossing 32K does not
+-    // jump straight to the full 131072-token, ~14 GiB worst case. Still
+-    // grow-only, so repeat runs on one session reuse the largest allocation.
+-    const int want_n_ctx = causal_lm::pick_kv_cache_context(T_prompt + gen_budget, ceiling);
++    // Grow in 32-token steps, retaining only what this session needs.
++    const int want_n_ctx = std::min(ceiling, (T_prompt + gen_budget + 31) & ~31);
+     if (cc->kv_cache.ctx != nullptr && cc->kv_cache.n_ctx < want_n_ctx) {
+         cc->kv_cache.free();
+     }
+@@ -974,7 +979,7 @@
+         }
+ 
+         const int64_t t_pf0 = perf_debug ? ggml_time_us() : 0;
+-        if (ggml_backend_sched_graph_compute(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
++        if (cm->weight_storage.compute_cpu(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss run: prefill compute failed");
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+@@ -1068,7 +1073,7 @@
+             t_step_input_us += t_c0 - t_i0;
+         }
+ 
+-        if (ggml_backend_sched_graph_compute(cc->sched, sb.graph) != GGML_STATUS_SUCCESS) {
++        if (cm->weight_storage.compute_cpu(cc->sched, sb.graph) != GGML_STATUS_SUCCESS) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss step: graph compute failed");
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+@@ -1205,6 +1210,7 @@
+     if (cm == nullptr || cm->plan.scheduler_list.empty() || !cm->mel.has_value()) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
++    std::lock_guard<std::recursive_mutex> stage_lock(cm->stage_mutex);
+     // Batched decode requires the flash step path and dump-free operation.
+     if (!cc->decoder_use_flash || transcribe::debug::enabled() || n == 1) {
+         return run_batch_serial(cc, pcm, n_samples, n, params);
+@@ -1411,7 +1417,7 @@
+         }
+ 
+         transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
+-        if (ggml_backend_sched_graph_compute(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
++        if (cm->weight_storage.compute_cpu(cc->sched, pb.graph) != GGML_STATUS_SUCCESS) {
+             return TRANSCRIBE_ERR_BACKEND;
+         }
+         std::vector<int32_t> amax(n, 0);
+--- a/src/arch/moss/moss.h
++++ b/src/arch/moss/moss.h
+@@ -25,6 +25,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -77,6 +78,7 @@
+ 
+     std::string chat_template;  // informational; not used at inference
+ 
++    std::recursive_mutex stage_mutex;
+     MossModel() = default;
+     ~MossModel() override;
+ 
+--- a/src/transcribe-mmap.cpp
++++ b/src/transcribe-mmap.cpp
+@@ -29,6 +29,7 @@
+ #        define NOMINMAX
+ #    endif
+ #    include <windows.h>
++#    include <psapi.h>
+ #    define TRANSCRIBE_MMAP_WIN32 1
+ #elif defined(__unix__) || defined(__APPLE__)
+ #    include <fcntl.h>
+@@ -203,13 +204,13 @@
+         CloseHandle(file);
+         return false;
+     }
+-    // The section keeps the file referenced and the view keeps the section
+-    // alive, so neither handle is needed once the view exists.
++    // StreamClip retains the section for subsequent inference stages.
+     void * addr = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+     if (addr == nullptr) {
+         set_why_win32(why, "MapViewOfFile failed");
+     }
+-    CloseHandle(mapping);
++    if (addr == nullptr) CloseHandle(mapping);
++    else section_ = mapping;
+     CloseHandle(file);
+     if (addr == nullptr) {
+         return false;
+@@ -217,11 +218,34 @@
+ 
+     addr_ = addr;
+     size_ = static_cast<size_t>(file_size.QuadPart);
++    // The pinned GGUF ends with the decoder. Reuse its most frequently
++    // accessed weights within the available headroom. Leave room for KV,
++    // graph, temporary views, and UI growth. Unknown pressure means no cache.
++    PROCESS_MEMORY_COUNTERS counters{};
++    constexpr size_t budget = 600ULL << 20;
++    hot_start_ = size_;
++    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) &&
++        counters.WorkingSetSize < budget) {
++        const size_t hot = std::min<size_t>(380ULL << 20, budget - counters.WorkingSetSize);
++        hot_start_ -= std::min(hot, size_);
++    }
+     prefetch_view(addr_, size_);
+     return true;
+ }
+ 
++bool MappedFile::share_view(MappedFile & next) const {
++    if (!section_ || next.addr_) return false;
++    next.addr_ = MapViewOfFile(section_, FILE_MAP_READ, 0, 0, 0);
++    if (!next.addr_) return false;
++    next.size_ = size_;
++    return true;
++}
++
+ void MappedFile::reset() noexcept {
++    if (section_) {
++        CloseHandle(section_);
++        section_ = nullptr;
++    }
+     if (addr_ != nullptr) {
+         (void) UnmapViewOfFile(addr_);
+     }
+--- a/src/transcribe-mmap.h
++++ b/src/transcribe-mmap.h
+@@ -57,8 +57,14 @@
+ 
+     size_t size() const noexcept { return size_; }
+ 
++    // StreamClip: another read-only view of the same pinned file, even after rename.
++    size_t hot_start() const noexcept { return hot_start_; }
++    bool share_view(MappedFile & next) const;
++
+   private:
+     void * addr_ = nullptr;
++    void * section_ = nullptr;
++    size_t hot_start_ = 0;
+     size_t size_ = 0;
+ };
+ 
+--- a/src/transcribe-load-common.h
++++ b/src/transcribe-load-common.h
+@@ -18,6 +18,7 @@
+ 
+ #pragma once
+ 
++#include "ggml-backend.h"
+ #include "transcribe-backend.h"
+ #include "transcribe-mmap.h"
+ #include "transcribe.h"
+@@ -114,6 +115,7 @@
+ 
+     // True when `t`'s data lives in the file mapping.
+     bool is_mapped(const ggml_tensor * t) const noexcept;
++    ggml_status compute_cpu(ggml_backend_sched_t sched, ggml_cgraph * graph);
+ 
+   private:
+     friend transcribe_status allocate_weights(const std::string &                  path,
+--- a/src/transcribe-load-common.cpp
++++ b/src/transcribe-load-common.cpp
+@@ -503,6 +503,73 @@
+     return t != nullptr && mapped_buffer_ != nullptr && t->buffer == mapped_buffer_;
+ }
+ 
++// StreamClip Win64 CPU: constrain resident weights to one synchronous
++// subgraph. All views refer to the same pinned read-only file section.
++ggml_status WeightStorage::compute_cpu(ggml_backend_sched_t sched, ggml_cgraph * graph) {
++    struct Window {
++        struct Binding {
++            ggml_tensor * tensor;
++            void * data;
++            ggml_backend_buffer_t buffer;
++        };
++        const WeightStorage & storage;
++        ggml_backend_sched_t sched;
++        MappedFile view;
++        ggml_backend_buffer_t buffer = nullptr;
++        std::vector<Binding> saved;
++        size_t bytes = 0;
++        bool failed = false;
++
++        Window(const WeightStorage & owner, ggml_backend_sched_t s) : storage(owner), sched(s) {}
++        ~Window() {
++            ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
++            reset();
++        }
++
++        void reset() {
++            for (const auto & b : saved) {
++                b.tensor->data = b.data;
++                b.tensor->buffer = b.buffer;
++            }
++            saved.clear();
++            bytes = 0;
++            safe_buffer_free(buffer);
++            buffer = nullptr;
++            view.reset();
++        }
++
++        static bool eval(ggml_tensor * node, bool ask, void * data) {
++            auto & w = *static_cast<Window *>(data);
++            if (!ask) {
++                // ggml synchronizes the CPU graph before this callback.
++                w.reset();
++                return !w.failed;
++            }
++            auto * t = node->src[0];
++            if (node->op != GGML_OP_MUL_MAT || !w.storage.is_mapped(t)) return false;
++            const auto & file = w.storage.file_;
++            const size_t offset = static_cast<char *>(t->data) - static_cast<char *>(file.addr());
++            if (offset >= file.hot_start()) return false;
++            if (!w.buffer) {
++                if (!file.share_view(w.view) ||
++                    !(w.buffer = ggml_backend_cpu_buffer_from_ptr(w.view.addr(), w.view.size()))) {
++                    w.failed = true;
++                    return true;
++                }
++                ggml_backend_buffer_set_usage(w.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            }
++            w.saved.push_back({t, t->data, t->buffer});
++            t->data = static_cast<char *>(w.view.addr()) + offset;
++            t->buffer = w.buffer;
++            w.bytes += ggml_nbytes(t);
++            return w.bytes >= 32 * 1024 * 1024;
++        }
++    } window(*this, sched);
++    ggml_backend_sched_set_eval_callback(sched, Window::eval, &window);
++    const auto status = ggml_backend_sched_graph_compute(sched, graph);
++    return window.failed ? GGML_STATUS_ALLOC_FAILED : status;
++}
++
+ bool mmap_allowed(const transcribe_model_load_params * params) {
+     if (params != nullptr && params->no_mmap) {
+         return false;
+@@ -702,6 +769,12 @@
+         return st;
+     }
+ 
++    // StreamClip requires file-backed MOSS weights. Do not silently copy
++    // the entire model into private memory when mapping is unavailable.
++    if (!out.mapped_buffer_ && error_tag && std::string(error_tag) == "moss") {
++        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss: memory mapping required (%s)", why.c_str());
++        return TRANSCRIBE_ERR_BACKEND;
++    }
+     if (const transcribe_status st = allocate_copied_weights(ctx_meta, plan, error_tag, out); st != TRANSCRIBE_OK) {
+         return st;
+     }

@@ -1,5 +1,5 @@
 """Offline regressions for the audited workflow. Run: python -B workflow_test.py."""
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -17,6 +17,7 @@ def check_private_visual_review() -> None:
         settings = app.Settings(base_dir=folder, auto_slice=True, publish_visibility="public", llm_model="test-vision", subtitle_burn_enabled=False, publish_interval_seconds=0)
         settings.ensure_dirs()
         db = app.Database(root / "app.db")
+        settings.publish_account_id = db.upsert_cookie_account("离线投稿", "DedeUserID=11; SESSDATA=offline; bili_jct=offline", "publish")
         service = app.RecorderService(settings, db, app.queue.Queue())
         source = root / "source.mp4"
         source.write_bytes(b"offline source")
@@ -26,7 +27,7 @@ def check_private_visual_review() -> None:
         app.write_json_atomic(source.with_suffix(".transcript.json"), {
             "segments": segments, "asr_metadata": {"audio_timeline_signature": app.asr_timeline_signature(source)},
         })
-        candidate = {"source": "llm", "start": 0, "end": 60, "title": "挑战成功了", "cover_text": "挑战成功了", "reason": "一场挑战的结果", "review_flags": ["privacy"]}
+        candidate = {"source": "llm", "start": 0, "end": 60, "title": "挑战成功了", "cover_text": "挑战成功了", "reason": "一场挑战的结果", "review_flags": ["copyright_review"]}
         package_path = source.with_suffix(".publish.json")
         app.write_json_atomic(package_path, {"candidates": [{**candidate, "render_interval": {"start": 0, "end": 60}}]})
         scheduled = []
@@ -40,19 +41,21 @@ def check_private_visual_review() -> None:
         def render(_source, destination, *_args):
             destination.write_bytes(b"offline rendered clip")
 
-        def thumbnail(_source, destination, *_args):
+        def thumbnail(_source, destination, *_args, **_layout):
             app.Image.new("RGB", (1280, 720), "#445566").save(destination)
 
         try:
             with patch.object(service, "_schedule_task", side_effect=lambda task, work: scheduled.append((task, work))), patch.object(service.ffmpeg, "has_video", return_value=True), patch.object(service.ffmpeg, "_run", side_effect=frame_command), patch.object(service.ffmpeg, "clip", side_effect=render) as rendered, patch.object(service.ffmpeg, "thumbnail", side_effect=thumbnail), patch.object(app.LLMClient, "vision", return_value='{"approved":false,"frame_index":0,"reason":"标题超出逐字证据"}'):
                 service._auto_slice(db.get_recording(rid), [candidate])
+                rendered.assert_not_called()
+                scheduled.pop(0)[1]()
                 rendered.assert_called_once()
             clip = db.list_clips()[0]
             cid = clip["id"]
             assert clip["status"] == "complete" and Path(clip["path"]).is_file()
             app.validate_cover(Path(clip["thumbnail_path"]))
             state, flags, metadata = db.clip_review(cid)
-            assert state == "manual_review" and "privacy" in flags
+            assert state == "manual_review" and "copyright_review" in flags
             assert metadata["visual_review"]["approved"] is False and metadata["visual_review"]["selected_frame_index"] >= 1
             assert "cover_checked" not in metadata["state_history"]
             assert json.loads(package_path.read_text(encoding="utf-8"))["candidates"][0]["visual_review"]["approved"] is False
@@ -63,6 +66,14 @@ def check_private_visual_review() -> None:
             queued = json.loads(upload["metadata_json"])
             assert queued["visibility"] == "self" and "标题超出逐字证据" in queued["review_warning"]
             assert len(scheduled) == 1 and scheduled[0][0] == tid
+            db.set_clip_review(cid, state, ["privacy"], metadata)
+            try:
+                service.enqueue_upload(cid, start=False, force=True)
+            except RuntimeError as exc:
+                assert "隐私" in str(exc)
+            else:
+                raise AssertionError("画面复核提醒不能绕过隐私阻断")
+            db.set_clip_review(cid, state, flags, metadata)
 
             # Cached media and editable packages cannot erase the rendered review.
             conflicting = {**candidate, "visual_review": {"approved": True, "reason": "旧结果"}}
@@ -122,14 +133,18 @@ def check_private_visual_review() -> None:
             normal_uid = service.enqueue_upload(normal, start=False)
             normal_metadata = json.loads(db.get_upload(normal_uid)["metadata_json"])
             assert normal_metadata["visibility"] == "public" and not normal_metadata["review_warning"]
+            assert not db.get_upload(normal_uid)["task_id"]
+            with patch.object(service, "_schedule_upload"):
+                service.confirm_upload(normal_uid, service.upload_preview(normal_uid)["confirmation"])
             with patch.object(service, "_cookie_for", return_value="offline"), patch.object(app.BilibiliUploader, "upload", return_value="BV-public") as uploader, patch.object(service, "_refresh_upload_receipt"):
                 service._upload_worker(normal_uid, db.get_upload(normal_uid)["task_id"])
             assert uploader.call_args.args[-2] == "public"
 
-            # The same clean clip sent by automation must stay private under a public default.
-            auto_uid = service.enqueue_upload(normal, start=False, auto=True, account_id=2)
+            # New clean automatic items respect the configured visibility.
+            with patch.object(service, "_schedule_upload"):
+                auto_uid = service.enqueue_upload(normal, auto=True, account_id=2)
             auto_task = db.get_upload(auto_uid)["task_id"]
-            assert json.loads(db.get_upload(auto_uid)["metadata_json"])["visibility"] == "self"
+            assert json.loads(db.get_upload(auto_uid)["metadata_json"])["visibility"] == "public"
 
             # A legacy pending task can carry its automatic origin only in the task payload.
             db.set_upload_metadata(auto_uid, {"visibility": "public"})
@@ -165,7 +180,7 @@ def run() -> None:
             collector = app.DanmakuCollector(None, "1", root / "chat.jsonl", 0, clock, 5, lambda _: None)
             assert collector._history_event({"timeline": "2026-09-08 22:00:10", "text": "chat"})["offset"] == 10
             assert collector._history_event({"timeline": "2026-09-08T14:00:10Z", "text": "chat"})["offset"] == 10
-            assert app._wall_timestamp("2026-09-08 14:00:10") == datetime(2026, 9, 8, 14, 0, 10, tzinfo=timezone.utc).timestamp()
+            assert app._wall_timestamp("2026-09-08 14:00:10") == datetime(2026, 9, 8, 14, 0, 10, tzinfo=UTC).timestamp()
             rows = [{"offset": 28810, "timestamp": "2026-09-08T14:00:12Z", "text": "legacy"}, {"offset": 20, "timestamp": "2026-09-08T14:00:22Z", "text": "new", "clock_version": 2}]
             chat = root / "chat.jsonl"
             chat.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
@@ -193,7 +208,7 @@ def run() -> None:
             assert "copyright_restricted" in flags
             pool = [{"start": index * 100, "end": index * 100 + 60, "title": f"候选{index}", "confidence": 0.9} for index in range(17)]
             pool_segments = [{**segment, "start": segment["start"] + index * 100, "end": segment["end"] + index * 100} for index in range(17) for segment in segments]
-            decisions = {"selected": [{**pool[index - 1], "id": index, "title": "挑战一波三折，终于过关了", "title_candidates": ["挑战一波三折，终于过关了"], "cover_text": "以为能直接过\n过关可真不容易", "reason": "合成事件", "watch_reason": "合成挑战的结果", "title_evidence": pool_segments[(index - 1) * 2:index * 2]} for index in [1, 5, 8]], "rejected": [{"id": index, "reason": "重复短问答"} for index in range(1, 18) if index not in [1, 5, 8]], "reason": "保留三个独立事件，舍弃重复短问答"}
+            decisions = {"selected": [{**pool[index - 1], "id": index, "title": "挑战一波三折，终于过关了", "title_candidates": ["挑战一波三折，终于过关了"], "cover_text": "以为能直接过\n过关可真不容易", "reason": "合成事件", "watch_reason": "合成挑战的结果", "fun_score": 7, "title_evidence": pool_segments[(index - 1) * 2:index * 2]} for index in [1, 5, 8]], "rejected": [{"id": index, "reason": "重复短问答"} for index in range(1, 18) if index not in [1, 5, 8]], "reason": "保留三个独立事件，舍弃重复短问答"}
             with patch.object(app.LLMClient, "chat", return_value=json.dumps(decisions, ensure_ascii=False)):
                 curated = app.curate_highlights(pool, 3134, settings, lambda _: None, pool_segments)
             assert [item["start"] for item in curated] == [0, 400, 700]
@@ -221,6 +236,10 @@ def run() -> None:
                 ids = list(workers.map(lambda _: service.enqueue_upload(cid, start=False), range(12)))
             assert len(set(ids)) == 1 and len(db.list_uploads()) == 1
             upload_id = ids[0]
+            assert not db.get_upload(upload_id)["task_id"]
+            settings.publish_account_id = db.upsert_cookie_account("离线投稿", "DedeUserID=22; SESSDATA=offline; bili_jct=offline", "publish")
+            with patch.object(service, "_schedule_upload"):
+                service.confirm_upload(upload_id, service.upload_preview(upload_id)["confirmation"])
             task_id = db.get_upload(upload_id)["task_id"]
             calls = []
 
@@ -270,6 +289,15 @@ def run() -> None:
             with patch.object(renderer, "_run", side_effect=frame_command), patch.object(app.LLMClient, "vision", return_value='{"approved":true,"frame_index":2,"reason":"主体清楚，事件有回应"}'):
                 chosen = renderer.review_cover(source, source, 0, 60, {"source": "llm", "representative_timestamp": 20}, lambda _: None)
             assert chosen["representative_timestamp"] == 3 and chosen["visual_review"]["method"] == "vision"
+            assert chosen["cover_text_side"] == "left" and "text_side" not in chosen["visual_review"], "no side given falls back to the left"
+            for reply, side in (('{"approved":true,"frame_index":1,"text_side":"right","reason":"主播在左边"}', "right"),
+                                ('{"approved":true,"frame_index":1,"text_side":"middle","reason":"位置写错"}', "left")):
+                with patch.object(renderer, "_run", side_effect=frame_command), patch.object(app.LLMClient, "vision", return_value=reply):
+                    sided = renderer.review_cover(source, source, 0, 60, {"source": "llm"}, lambda _: None)
+                assert sided["cover_text_side"] == side and sided["visual_review"].get("text_side") in (side, None), sided
+            with patch.object(renderer, "_run", side_effect=frame_command), patch.object(app.LLMClient, "vision", side_effect=AssertionError("manual edit called AI")):
+                kept = renderer.review_cover(source, source, 0, 60, {"source": "manual", "cover_text_side": "right", "editor_frame_time": 3}, lambda _: None)
+            assert kept["cover_text_side"] == "right", "an editor re-render keeps the original side"
             assert chosen["visual_review"]["model"] == "test-vision"
             with patch.object(renderer, "_run", side_effect=frame_command), patch.object(app.LLMClient, "vision", return_value='{"approved":false,"frame_index":1,"reason":"标题夸大"}'):
                 rejected = renderer.review_cover(source, source, 0, 60, {"source": "llm"}, lambda _: None)
@@ -323,13 +351,14 @@ def run() -> None:
 
 
 def check_desktop() -> None:
+    from legacy import desktop as gui
     with tempfile.TemporaryDirectory(prefix="workflow-ui-") as folder:
         root_path = Path(folder)
         app.Settings(base_dir=str(root_path / "data"), auto_slice=False).save(root_path / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.attributes("-alpha", 0.0)
         with patch.object(app, "runtime_root", return_value=root_path), patch.object(app.RecorderService, "start"):
-            desktop = app.DesktopApp(root)
+            desktop = gui.DesktopApp(root)
             try:
                 desktop.db.add_room("1", "界面测试主播")
                 video = root_path / "sample.mp4"
@@ -379,26 +408,26 @@ def check_desktop() -> None:
                     desktop._settings_category_list.event_generate("<<TreeviewSelect>>")
                     root.update()
                     assert not desktop._media_details.winfo_ismapped()
-                    checkbox = next(child for child in desktop._media_details.master.winfo_children() if isinstance(child, app.ttk.Checkbutton))
+                    checkbox = next(child for child in desktop._media_details.master.winfo_children() if isinstance(child, gui.ttk.Checkbutton))
                     checkbox.invoke()
                     root.update()
                     assert desktop._media_details.winfo_ismapped()
                     checkbox.invoke()
                 desktop.room_tree.selection_set("1")
-                with patch.object(app.simpledialog, "askstring", side_effect=AssertionError("sequential dialogs returned")):
+                with patch.object(gui.simpledialog, "askstring", side_effect=AssertionError("sequential dialogs returned")):
                     desktop._edit_room()
                 root.update()
                 desktop._room_editor_vars["name"].set("更新后的主播")
                 widgets = [desktop._room_editor]
                 for widget in widgets:
                     widgets.extend(widget.winfo_children())
-                save = next(widget for widget in widgets if isinstance(widget, app.ttk.Button) and str(widget["text"]) == "保存主播配置")
+                save = next(widget for widget in widgets if isinstance(widget, gui.ttk.Button) and str(widget["text"]) == "保存主播配置")
                 assert save.winfo_rooty() + save.winfo_height() <= desktop._room_editor.winfo_rooty() + desktop._room_editor.winfo_height()
                 save.invoke()
                 assert desktop.db.get_room("1")["name"] == "更新后的主播"
                 before = app.asdict(desktop.settings)
                 desktop.setting_vars["subtitle_color"].set("not-a-color")
-                with patch.object(app.messagebox, "showerror") as error:
+                with patch.object(gui.messagebox, "showerror") as error:
                     desktop._save_settings()
                     error.assert_called_once()
                 assert app.asdict(desktop.settings) == before

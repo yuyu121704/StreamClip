@@ -6,10 +6,12 @@ Button {
     property bool primary: false
     property bool destructive: false
     property string symbol: ""
+    property string operation: ""
+    readonly property bool working: !!operation && !!bridge.pending[operation]
     readonly property color foreground: !enabled ? uiTheme.current.colors.disabledInk : primary ? uiTheme.current.colors.onPrimary : destructive ? uiTheme.current.colors.danger : uiTheme.current.colors.ink
     padding: 8
     leftPadding: display === AbstractButton.IconOnly ? 10 : 14
-    rightPadding: leftPadding
+    rightPadding: leftPadding + (working ? 18 : 0)
     implicitHeight: 40
     implicitWidth: Math.max(display === AbstractButton.IconOnly ? 36 : 0, implicitContentWidth + leftPadding + rightPadding)
     spacing: 7
@@ -28,6 +30,16 @@ Button {
     ToolTip.visible: hovered && display === AbstractButton.IconOnly
     ToolTip.text: text
     ToolTip.delay: 500
+    BusyIndicator {
+        anchors.right: parent.right
+        anchors.rightMargin: 4
+        anchors.verticalCenter: parent.verticalCenter
+        width: 16
+        height: 16
+        running: button.working
+        visible: running
+        Accessible.name: button.text + "处理中"
+    }
     background: Rectangle {
         radius: 10
         color: !button.enabled ? (button.flat ? "transparent" : uiTheme.current.colors.disabled) : button.primary ? (button.down ? uiTheme.current.colors.primaryPressed : button.hovered ? uiTheme.current.colors.primaryHover : uiTheme.current.colors.primary) : button.down ? uiTheme.current.colors.controlPressed : button.hovered ? uiTheme.current.colors.controlHover : button.flat ? "transparent" : uiTheme.current.colors.control

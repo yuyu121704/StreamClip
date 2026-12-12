@@ -198,5 +198,10 @@ RowLayout {
         onClicked: filters.library.setFilter("", "")
     }
     Item { Layout.fillWidth: true }
-    Label { text: filters.state.count + " / " + filters.state.total + " 条"; color: uiTheme.current.colors.muted }
+    ActionButton {
+        visible: !!filters.state.hasMore
+        text: "加载更多"
+        onClicked: filters.library.loadMore()
+    }
+    Label { text: filters.state.count === filters.state.total ? qsTr("共 %1 条").arg(filters.state.total) : qsTr("%1 / %2 条").arg(filters.state.count).arg(filters.state.total); color: uiTheme.current.colors.muted }
 }

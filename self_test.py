@@ -1,5 +1,7 @@
 """Run the offline checks without opening the desktop window."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import argparse
 import ast
@@ -10,15 +12,101 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+from contextlib import closing, suppress
 from unittest.mock import Mock, patch
 
 import app
+from datetime import UTC
+
+
+def assert_atomic_writes() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / "settings.json"
+        write_text = Path.write_text
+        writers = 20
+        simultaneous = threading.Barrier(writers, timeout=10)
+
+        def finish_together(path, *args, **kwargs):
+            result = write_text(path, *args, **kwargs)
+            simultaneous.wait()
+            return result
+
+        with patch.object(Path, "write_text", finish_together), ThreadPoolExecutor(writers) as pool:
+            list(pool.map(lambda index: app.write_json_atomic(target, {"writer": index}), range(writers)))
+        result = json.loads(target.read_text(encoding="utf-8"))
+        assert result in ({"writer": index} for index in range(writers))
+        with patch.object(app.os, "fsync", side_effect=OSError("disk error")):
+            try:
+                app.write_json_atomic(target, {"failed": True})
+            except OSError:
+                pass
+            else:
+                raise AssertionError("An unsynced file was committed")
+        assert json.loads(target.read_text(encoding="utf-8")) == result
+        assert list(target.parent.iterdir()) == [target]
+
+
+def assert_publish_slot_scheduling() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        db = app.Database(Path(folder) / "test.db")
+        settings = app.Settings(base_dir=folder, publish_interval_seconds=60)
+        service = app.RecorderService(settings, db, app.queue.Queue())
+        first = threading.Event()
+        from quick_ui import upload_row
+        rid = db.create_recording("1", "slots", "slots", "test.mp4", app.now_text())
+        ids = []
+        for uid in range(1, 6):
+            cid = db.create_clip(rid, str(uid), uid, uid + 1, f"{uid}.mp4")
+            tid, _ = db.create_task("upload", str(uid), {"upload_id": uid})
+            assert db.create_upload(cid, str(uid), "", "", 21, task_id=tid) == uid
+            ids.append(tid)
+        try:
+            with patch.object(service, "_upload_worker", side_effect=lambda *_: first.set()):
+                for uid, tid in enumerate(ids, 1):
+                    service._schedule_upload(uid, tid)
+                assert first.wait(2)
+                assert service.executor.submit(lambda: "analysis").result(2) == "analysis"
+                assert service.control_executor.submit(lambda: "check now").result(2) == "check now"
+                pending = [json.loads(db.get_task(tid)["result_json"])["not_before"] for tid in ids[1:]]
+                assert all(b - a >= 59 for a, b in zip(pending, pending[1:], strict=False))
+                rows = {item["id"]: upload_row(item) for item in db.list_uploads()}
+                assert rows[2]["state"] == "排期中 " + time.strftime("%H:%M", time.localtime(pending[0]))
+                service.cancel_task(ids[-1])
+                assert db.get_task(ids[-1])["status"] == "cancelled"
+        finally:
+            service.stop()
+        restarted = app.RecorderService(settings, db, app.queue.Queue())
+        try:
+            due = json.loads(db.get_task(ids[1])["result_json"])["not_before"]
+            with patch.object(restarted, "_upload_worker", side_effect=AssertionError("sent early")):
+                restarted._schedule_upload(2, ids[1])
+                assert json.loads(db.get_task(ids[1])["result_json"])["not_before"] == due
+        finally:
+            restarted.stop()
+
+
+def assert_json_reply_parsing() -> None:
+    assert app.extract_json("42") == 42
+    assert app.extract_json('```json\n[{"name":"}"}]\n```') == [{"name": "}"}]
+    assert app.extract_json('说明 [note] 随后 {"items":[1,2]} 完毕') == {"items": [1, 2]}
+    for content in ("{bad" + "x" * 1_000_000, "result " + "[" * 1_000_000):
+        started = time.perf_counter()
+        try:
+            app.extract_json(content)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid model reply accepted")
+        assert time.perf_counter() - started < 0.1, "Malformed reply parsing took more than 100 ms"
 
 
 def assert_task_id_formatting() -> None:
@@ -122,18 +210,20 @@ def assert_media_resource_limits() -> None:
                 active -= 1
                 completed += 1
 
-    with patch.object(app.FFmpeg, "_media_lock", ObservedGate()), patch.object(app.subprocess, "run", side_effect=run):
-        with app.ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(renderer._run, command, 90) for renderer in renderers]
-            try:
-                assert entered.wait(5) and all_waiting.wait(5)
-                assert executor.submit(renderers[0]._run, probe, 15).result(5) == (0, "probe", "")
-                with state_lock:
-                    assert active == peak == 1 and completed == 0
-            finally:
-                release.set()
-            assert [future.result(5) for future in futures] == [(0, "media", "")] * 4
-            assert peak == 1 and completed == 4
+    with (
+        patch.object(app.FFmpeg, "_media_lock", ObservedGate()), patch.object(app.subprocess, "run", side_effect=run),
+        app.ThreadPoolExecutor(max_workers=5) as executor,
+    ):
+        futures = [executor.submit(renderer._run, command, 90) for renderer in renderers]
+        try:
+            assert entered.wait(5) and all_waiting.wait(5)
+            assert executor.submit(renderers[0]._run, probe, 15).result(5) == (0, "probe", "")
+            with state_lock:
+                assert active == peak == 1 and completed == 0
+        finally:
+            release.set()
+        assert [future.result(5) for future in futures] == [(0, "media", "")] * 4
+        assert peak == 1 and completed == 4
     for failure in (FileNotFoundError("ffmpeg"), subprocess.TimeoutExpired(command, 90)):
         with patch.object(app.subprocess, "run", side_effect=failure):
             try:
@@ -145,6 +235,53 @@ def assert_media_resource_limits() -> None:
         assert app.FFmpeg._media_lock.acquire(blocking=False), "failed media command leaked its gate"
         app.FFmpeg._media_lock.release()
     print("Media resource checks passed: bounded input/output/filter threads, shared queue, free probes, all jobs complete, exception release")
+
+
+def assert_media_profiles() -> None:
+    with tempfile.TemporaryDirectory(prefix="streamclip-profile-") as folder:
+        config = Path(folder) / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        settings = app.Settings.load(config)
+        assert settings.media_profile == "memory"
+        settings.media_profile = "balanced"
+        settings.save(config)
+        assert app.Settings.load(config).media_profile == "balanced"
+        config.write_text('{"media_profile":["invalid"]}', encoding="utf-8")
+        assert app.Settings.load(config).media_profile == "memory"
+        renderer = app.FFmpeg(settings)
+        command = ["ffmpeg", "-i", "input.mp4", "output.mp4"]
+        barrier = threading.Barrier(2)
+
+        def run(args, timeout):
+            assert args[args.index("-i") - 2:args.index("-i")] == ["-threads", "4"]
+            barrier.wait(5)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(renderer, "ensure_tools"), patch.object(app.os, "cpu_count", return_value=8), \
+                patch.object(renderer, "_execute", side_effect=run), \
+                app.ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(renderer._run, command, 5) for _ in range(2)]
+            assert all(job.result(8)[0] == 0 for job in jobs)
+
+        settings.media_profile = "fast"
+        renderer._hardware_encoder = "h264_nvenc"
+        encoders = []
+
+        def encode(args, timeout):
+            encoder = args[args.index("-c:v") + 1]
+            encoders.append(encoder)
+            out = Path(args[-1])
+            assert not out.exists()
+            out.write_bytes(encoder.encode())
+            return (1, "", "encoder initialization failed") if encoder == "h264_nvenc" else (0, "", "")
+
+        target = Path(folder) / "out.mp4"
+        info = {"streams": [{"codec_type": "video", "width": 640, "height": 360}]}
+        with patch.object(renderer, "media_info", return_value=info), patch.object(renderer, "_run", side_effect=encode), \
+                patch.object(renderer, "validate_media") as validate:
+            renderer.clip(Path(folder) / "in.mp4", target, 0, 1)
+            assert encoders == ["h264_nvenc", "libx264"] and target.read_bytes() == b"libx264"
+            validate.assert_called_once()
 
 
 def assert_asr_timeline_guards() -> None:
@@ -187,7 +324,7 @@ def assert_asr_timeline_guards() -> None:
         original = audio.read_bytes()
         marker.write_text("{}", encoding="utf-8")
         for mode in ("nonzero", "decode-error", "missing", "invalid-wav", "empty-wav", "exception", "source-changed"):
-            def fail(args, _timeout):
+            def fail(args, _timeout, *, mode=mode):
                 target = Path(args[-1])
                 if mode == "exception":
                     raise RuntimeError("synthetic launch failure")
@@ -299,6 +436,7 @@ def assert_transcript_timeline_guards() -> None:
                     patch.object(service, "_start_glossary_job"):
                 service._analyze_recording(rid, tid)
             canonical = source.with_suffix(".asr.wav")
+            assert not canonical.exists(), "verified ASR scratch audio was retained"
             assert vad.call_args.args[0] == trim.call_args.args[0] == canonical
             assert transcribe.call_args.args[0] == source.with_suffix(".vad.asr.wav") and transcribe.call_args.args[2] == 1.0
             assert db.get_task(tid)["status"] == "complete"
@@ -379,7 +517,7 @@ def assert_asr_media_timeline_with_ffmpeg(output_dir: Path) -> None:
 
     def tone(path, start, frequency):
         values = samples(path, start)
-        crossings = sum(a <= 0 < b for a, b in zip(values, values[1:])) / (len(values) / 16000)
+        crossings = sum(a <= 0 < b for a, b in zip(values, values[1:], strict=False)) / (len(values) / 16000)
         assert abs(crossings - frequency) < 15, (path, start, crossings, frequency)
 
     assert 2.9 < duration(legacy) < 3.2 and abs(duration(audio) - 4.5) < 0.1
@@ -446,10 +584,27 @@ def assert_media_failure_guards() -> None:
             return FinishedProcess()
 
         try:
+            with patch.object(app.shutil, "disk_usage", return_value=app.shutil._ntuple_diskusage(100, 99, 1)), patch.object(service, "emit") as emit, patch.object(service, "_download_client") as client:
+                service._record_worker("1", {"stop": app.threading.Event()})
+                client.assert_not_called()
+                assert any("空间不足" in str(call) for call in emit.call_args_list)
+            external = Path(folder) / "original.mp4"
+            external.write_bytes(b"local media")
+            protected = settings.recordings_path / external.name
+            protected.write_bytes(b"existing user file")
+            with patch.object(service, "_schedule_task"), patch.object(service.ffmpeg, "duration", return_value=5):
+                task_id = service.import_media(external, auto_analyze=False, hardlink=True)
+                service._import_media_task(json.loads(db.get_task(task_id)["payload_json"]), task_id)
+                task = db.get_task(task_id)
+                assert task["status"] == "complete", task["error"]
+                linked = Path(json.loads(task["result_json"])["path"])
+                assert linked != external and linked.samefile(external)
+                linked.unlink()
+                assert external.read_bytes() == b"local media" and protected.read_bytes() == b"existing user file"
             with patch.object(service.ffmpeg, "ensure_tools"), patch.object(app.BilibiliClient, "room_info", side_effect=[{"live_status": True, "title": "测试录制"}, {"live_status": False}]), patch.object(app.BilibiliClient, "stream_urls", return_value=["https://example.invalid/live"]), patch.object(app.subprocess, "Popen", side_effect=recorded_process), patch.object(service.ffmpeg, "merge_recording_parts", side_effect=RuntimeError("synthetic media validation failure")), patch.object(service.ffmpeg, "duration", return_value=32.5), patch.object(service, "analyze_recording") as analyze:
                 service._record_worker("1", {"stop": app.threading.Event()})
                 analyze.assert_not_called()
-            record = db.get_recording(1)
+            record = next(record for record in db.list_recordings() if record["room_id"] == "1")
             assert record["status"] == "error" and "synthetic media validation failure" in record["error"]
             assert record["duration"] == 32.5 and "已保留 1 个原始分段" in record["error"]
             assert Path(record["path"]).read_bytes() == b"retained original segment"
@@ -592,15 +747,18 @@ def assert_fast_recording_exit() -> None:
 
         try:
             with patch.object(service.ffmpeg, "ensure_tools"), \
+                    patch("streamclip.pipeline.recorder.time", wraps=time) as recorder_clock, \
                     patch.object(app.BilibiliClient, "room_info", return_value={"live_status": True, "title": "Fast exit", "room_id": "1"}), \
                     patch.object(app.BilibiliClient, "stream_urls", return_value=["https://example.invalid/live"]), \
                     patch.object(app.subprocess, "Popen", side_effect=capture), \
                     patch.object(service.ffmpeg, "merge_recording_parts") as merge:
+                # All five workers must be able to start in the same millisecond.
+                recorder_clock.time.return_value = 1_790_000_000.0
                 background = [service.executor.submit(release_jobs.wait) for _ in range(4)]
                 service.check_now()
                 service.start_recording("1")
                 deadline = time.monotonic() + 5
-                while len(list(settings.recordings_path.glob("*.part*.ts"))) < len(rooms):
+                while len(list(settings.recordings_path.rglob("*.part*.ts"))) < len(rooms):
                     assert time.monotonic() < deadline, "busy task workers delayed live capture"
                     time.sleep(0.01)
                 assert all(job.running() for job in background)
@@ -612,6 +770,7 @@ def assert_fast_recording_exit() -> None:
                 merge.assert_not_called()
             records = db.list_recordings()
             assert len(spawned) == len(records) == len(rooms) and {record["room_id"] for record in records} == rooms
+            assert len({record["live_id"] for record in records}) == len(rooms)
             for record in records:
                 assert record["status"] == "error" and "尚未合并或校验" in record["error"]
                 assert Path(record["path"]).read_bytes() == b"raw segment"
@@ -758,6 +917,79 @@ def assert_fast_recording_exit() -> None:
     print("Fast exit checks passed: raw segment retained, blocked network does not delay exit or start capture, media subprocess cancelled")
 
 
+def assert_recording_controls() -> None:
+    with tempfile.TemporaryDirectory(prefix="liveclip-poll-") as folder:
+        settings = app.Settings(base_dir=folder, recover_max_attempts=1, recover_cooldown=10)
+        db = app.Database(Path(folder) / "app.db")
+        db.add_room("1", "live")
+        db.update_room_config("1", auto_record=0)
+        db.add_room("2", "disabled")
+        db.set_room_enabled("2", False)
+        db.ensure_room("local")
+        service = app.RecorderService(settings, db, app.queue.Queue())
+        live = {"live_status": True, "title": "offline test", "live_time": "session 1"}
+        try:
+            with patch.object(service, "_record_worker"), patch.object(service, "emit") as emit, \
+                    patch.object(app.BilibiliClient, "room_info", return_value=live) as poll, \
+                    patch.object(db, "list_receipt_uploads", return_value=[{"id": 1}, {"id": 2}]), \
+                    patch.object(service, "retry_upload", side_effect=[ValueError("bad receipt"), None]) as receipt, \
+                    patch.object(app.time, "monotonic", return_value=100) as clock:
+                service.start_recording("1")
+                service.check_now()
+                service.check_now()
+                assert [call.args[0] for call in receipt.call_args_list] == [1, 2]
+                assert [call.args[0] for call in poll.call_args_list] == ["1", "1"]
+                assert sum(call.args[0] == "room" for call in emit.call_args_list) == 1
+                assert not service._active["1"]["stop"].is_set()
+                db.update_room_config("1", auto_record=1)
+                service.stop_recording("1")
+                service._active.pop("1")
+                service.check_now()
+                assert not service.active_room_ids()
+                live["live_status"] = False
+                service.check_now()
+                live["live_status"] = True
+                service.check_now()
+                assert service._active["1"]["automatic"]
+                service.stop_recording("1")
+                service._active.pop("1")
+                live["live_time"] = "session 2"
+                service.check_now()
+                service._schedule_recording_recovery("1", service._active.pop("1"))
+                service.check_now()
+                assert not service.active_room_ids()
+                clock.return_value = 111
+                service.check_now()
+                service._schedule_recording_recovery("1", service._active.pop("1"))
+                clock.return_value = 130
+                service.check_now()
+                assert not service.active_room_ids(), "retry limit lost between attempts"
+                service.start_recording("1")
+                settings.auto_recover_recording = False
+                service._schedule_recording_recovery("1", service._active.pop("1"))
+                clock.return_value = 150
+                service.check_now()
+                assert not service.active_room_ids()
+                live["live_time"] = "session 3"
+                service.check_now()
+                db.set_room_enabled("1", False)
+                service.check_now()
+                assert service._active["1"]["stop"].is_set()
+
+            queued = []
+            for key, kind, auto, terminal in (("cancel", "upload", True, "cancelled"), ("manual", "upload", False, "error"),
+                                             ("work", "media_import", False, "error"), ("auto", "upload", True, "error")):
+                tid, _ = db.create_task(kind, key, {"auto": auto})
+                db.update_task(tid, terminal)
+                if key in {"auto", "work"}:
+                    queued.append(tid)
+            with patch.object(service, "retry_task", side_effect=[ValueError("offline error"), None]) as retry, patch.object(service, "emit"):
+                assert service.retry_failed_tasks() == 1
+                assert sorted(call.args[0] for call in retry.call_args_list) == queued
+        finally:
+            service.stop()
+
+
 def assert_recording_startup_retries() -> None:
     """Transient live URLs get a startup grace window before the record is failed."""
     with tempfile.TemporaryDirectory(prefix="liveclip-startup-retries-") as folder:
@@ -797,6 +1029,60 @@ def assert_recording_startup_retries() -> None:
         assert record["status"] == "error" and record["duration"] == 0
         service.executor.shutdown(wait=True)
     print("Recording startup retry checks passed: empty live streams receive six extra startup retries")
+
+
+def assert_recording_survives_account_cooldown() -> None:
+    with tempfile.TemporaryDirectory(prefix="liveclip-capture-cooldown-") as folder:
+        settings = app.Settings(base_dir=folder, danmaku_enabled=True, auto_slice=False,
+                                auto_recover_recording=False, record_retry_count=1, record_retry_delay=2)
+        settings.ensure_dirs()
+        db = app.Database(Path(folder) / "app.db")
+        db.add_room("1", "Reconnect")
+        service = app.RecorderService(settings, db, app.queue.Queue())
+        stop = threading.Event()
+        launches = []
+        clock = Mock(return_value=100)
+
+        def advance(seconds):
+            clock.return_value += seconds
+            return False
+
+        def request(req, **kwargs):
+            if "room_id=2" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 412, "blocked", {}, io.BytesIO())
+            return io.BytesIO(b'{"code":0,"data":{"live_status":1,"url":"https://example.invalid/stream"}}')
+
+        def capture(args, **kwargs):
+            launches.append(clock())
+            Path(args[-1]).write_bytes(b"recorded part")
+            if len(launches) == 1:
+                # Another room using the same account hits a rate limit during capture.
+                with suppress(RuntimeError):
+                    service._download_client().room_info("2")
+            else:
+                stop.set()
+            return Mock(stdin=None, poll=Mock(return_value=0))
+
+        try:
+            with patch.object(app.time, "monotonic", clock), patch.object(stop, "wait", side_effect=advance), \
+                    patch.object(app.urllib.request, "urlopen", side_effect=request), \
+                    patch.object(app, "DanmakuCollector") as chat, \
+                    patch.object(app.subprocess, "Popen", side_effect=capture), patch.object(service.ffmpeg, "ensure_tools"), \
+                    patch.object(service.ffmpeg, "merge_recording_parts", return_value=Path(folder) / "final.mp4") as merge, \
+                    patch.object(service.ffmpeg, "duration", side_effect=lambda p: 2 if p.suffix == ".ts" else 4):
+                chat.return_value.thread = None
+                chat.return_value.start.side_effect = lambda: chat.call_args.args[2].write_text("".join(
+                    json.dumps({"text": str(t), "offset": t, "clock_version": 2}) + "\n" for t in (1, 10, 61)),
+                    encoding="utf-8")
+                service._record_worker("1", {"stop": stop})
+            assert launches == [100, 160], launches
+            assert len(merge.call_args.args[0]) == 2 and len(db.list_recordings()) == 1
+            record = db.list_recordings()[0]
+            assert json.loads(record["metadata_json"])["capture_starts"] == [0, 60]
+            assert json.loads(record["song_breaks"]) == [2], "breaks must survive with song detection off"
+            assert [event["offset"] for event in app.load_danmaku_sidecar(Path(record["danmaku_path"]), 4)] == [1, 3]
+        finally:
+            service.executor.shutdown(wait=True)
 
 
 def assert_recording_reconnect_with_ffmpeg(output_dir: Path, *, truncate_packet: bool = False) -> None:
@@ -870,6 +1156,7 @@ def assert_recording_reconnect_with_ffmpeg(output_dir: Path, *, truncate_packet:
         assert merge.call_count == 1 and len(merge.call_args.args[0]) == 2
         record = db.list_recordings()[0]
         assert record["status"] == "complete" and not record["error"], record["error"]
+        assert 1 < json.loads(record["song_breaks"])[0] < 2
         target = Path(record["path"])
         renderer.validate_media(target, record["duration"], audio=True, decode=True)
         assert 4.4 < record["duration"] < 4.9, record["duration"]
@@ -883,7 +1170,7 @@ def assert_recording_reconnect_with_ffmpeg(output_dir: Path, *, truncate_packet:
         clip = output_dir / "across-http-reconnect.mp4"
         renderer.clip(target, clip, 1, 3.5)
         renderer.validate_media(clip, 2.5, audio=True, decode=True)
-        assert not list(settings.recordings_path.glob("*.ts"))
+        assert not list(settings.recordings_path.rglob("*.ts"))
     finally:
         service.executor.shutdown(wait=True)
         server.shutdown()
@@ -906,6 +1193,7 @@ def assert_clip_seek_guards() -> None:
             ("fast", 5, 0, "", (0, "", ""), True, 1),
             ("poc-exit-zero", 5, 0, poc, (0, "", ""), True, 2),
             ("mmco-nonzero", 3000, 1, mmco, (0, "", ""), True, 2),
+            ("preroll-missing-reference", 3000, 1, mmco, (0, "", ""), True, 3),
             ("not-a-seek", 0, 0, poc, (0, "", ""), False, 1),
             ("unrelated-error", 5, 1, "Permission denied", (0, "", ""), False, 1),
             ("other-decoder", 5, 0, "[aac @ 1] co located POCs unavailable", (0, "", ""), False, 1),
@@ -919,7 +1207,7 @@ def assert_clip_seek_guards() -> None:
             target.write_bytes(b"previous complete output")
             calls = []
 
-            def run(args, timeout):
+            def run(args, timeout, *, calls=calls, first_code=first_code, first_error=first_error, name=name, retry=retry):
                 calls.append((args, timeout))
                 assert "-xerror" in args and "-abort_on" in args
                 output = Path(args[-1])
@@ -931,6 +1219,8 @@ def assert_clip_seek_guards() -> None:
                     raise retry
                 if name != "missing-retry":
                     output.write_bytes(b"sequential output")
+                if name == "preroll-missing-reference" and len(calls) == 2:
+                    return 0, "", poc
                 return retry
 
             with patch.object(renderer, "media_info", return_value=info), patch.object(renderer, "_run", side_effect=run), patch.object(renderer, "validate_media", side_effect=RuntimeError("bad decoded output") if name == "failed-validation" else None) as validate:
@@ -943,19 +1233,24 @@ def assert_clip_seek_guards() -> None:
                         assert "请先修复或重新获取源录播再重试" in str(exc)
                 else:
                     assert success, name
-                    validate.assert_called_once_with(Path(calls[-1][0][-1]), 2, audio=True, decode=attempts == 2)
-                    assert target.read_bytes() == (b"sequential output" if attempts == 2 else b"partial fast seek output")
+                    validate.assert_called_once_with(Path(calls[-1][0][-1]), 2, audio=True, decode=attempts > 1)
+                    assert target.read_bytes() == (b"sequential output" if attempts > 1 else b"partial fast seek output")
             assert len(calls) == attempts, (name, len(calls))
             for args, _ in calls:
                 filters = args[args.index("-vf") + 1]
                 assert "scale=608:1080,setsar=1,pad=1920:1080:0:0:color=black,subtitles=" in filters, "portrait layout lost on seek/retry"
                 assert "Alignment=10" in filters and "MarginL=435" in filters and "OutlineColour=&H0068A394" in filters
             assert "-ss" in calls[0][0] and calls[0][1] == 1800
-            if attempts == 2:
-                args, timeout = calls[1]
-                assert "-ss" not in args and timeout == max(1800, (start + 2) * 2)
-                assert args[args.index("-vf") + 1].startswith(f"trim=start={start:.3f},setpts=PTS-{start:.3f}/TB,scale=608:1080,")
-                assert args[args.index("-af") + 1] == f"atrim=start={start:.3f},asetpts=PTS-{start:.3f}/TB"
+            for retry_index, (args, timeout) in enumerate(calls[1:]):
+                offset = max(0, start - 60) if retry_index == 0 else 0
+                trim = start - offset
+                if offset:
+                    assert args[args.index("-i") - 2:args.index("-i")] == ["-ss", f"{offset:.3f}"]
+                else:
+                    assert "-ss" not in args
+                assert timeout == max(1800, (trim + 2) * 2)
+                assert args[args.index("-vf") + 1].startswith(f"trim=start={trim:.3f},setpts=PTS-{trim:.3f}/TB,scale=608:1080,")
+                assert args[args.index("-af") + 1] == f"atrim=start={trim:.3f},asetpts=PTS-{trim:.3f}/TB"
             assert source.read_bytes() == b"original recording"
             assert not list(root.glob(".clip-*")), name
         for start, end in ((-1, 2), (2, 2), (3, 2), (float("nan"), 2), (0, float("inf"))):
@@ -967,7 +1262,7 @@ def assert_clip_seek_guards() -> None:
                 else:
                     raise AssertionError((start, end))
                 run.assert_not_called()
-    print("Clip seek guards passed: one selective retry, strict decoding, local subtitle clock, bounded timeout and atomic outputs")
+    print("Clip seek guards passed: bounded pre-roll, sequential fallback, strict decoding, subtitle clock and atomic outputs")
 
 
 def assert_clip_seek_with_ffmpeg(output_dir: Path, ffmpeg_path: str | None = None) -> None:
@@ -1009,7 +1304,7 @@ def assert_clip_seek_with_ffmpeg(output_dir: Path, ffmpeg_path: str | None = Non
         # its original command, and the repaired path with sequential output seek.
         seek = ["-ss", "5.100", "-i", str(media)] if media == normal else ["-i", str(media), "-ss", "5.100"]
         run([*seek, "-t", "2.000", "-map", "0:v:0", "-map", "0:a:0?", "-sn",
-             "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart", str(reference)])
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(reference)])
         for stream in (("0:v:0",) if media == silent else ("0:v:0", "0:a:0")):
             hashes = [run(["-i", str(path), "-map", stream, "-f", "framemd5", "-"]).splitlines()[10:] for path in (target, reference)]
             assert hashes[0] == hashes[1], (media.name, stream, "frames, samples or timestamps differ from sequential reference")
@@ -1029,7 +1324,7 @@ def assert_clip_seek_with_ffmpeg(output_dir: Path, ffmpeg_path: str | None = Non
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             assert result.returncode == 0 and not result.stderr.strip() and len(result.stdout) == 320 * 90
             frames.append(result.stdout)
-        changed = sum(abs(a - b) > 40 for a, b in zip(*frames))
+        changed = sum(abs(a - b) > 40 for a, b in zip(*frames, strict=False))
         assert (changed > 100) if visible else (changed < 30), (timestamp, changed, visible)
 
     packets = json.loads(renderer._run([settings.ffprobe_path, "-v", "error", "-select_streams", "v:0", "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", str(source)], 30)[1])["packets"]
@@ -1050,6 +1345,22 @@ def assert_clip_seek_with_ffmpeg(output_dir: Path, ffmpeg_path: str | None = Non
         raise AssertionError("actual source corruption passed strict sequential retry")
     assert protected.read_bytes() == original and damaged.read_bytes() == data
     assert not list(output_dir.glob(".clip-*"))
+    # The pre-roll seek lands inside the initial closed GOP. The requested cut
+    # uses an open GOP sixty seconds later, so this exercises the bounded retry.
+    long_source = output_dir / "long-open-gop.mp4"
+    run(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=65", "-f", "lavfi", "-i", "sine=r=48000:d=65",
+         "-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-bf", "3", "-x264-params", "open-gop=1:scenecut=0:b-adapt=0",
+         "-c:a", "aac", str(long_source)])
+    actual, reference = output_dir / "preroll.mp4", output_dir / "sequential-reference.mp4"
+    with patch.object(renderer, "_run", wraps=renderer._run) as calls:
+        renderer.clip(long_source, actual, 61.1, 63.1)
+    commands = [call.args[0] for call in calls.call_args_list if "-c:v" in call.args[0]]
+    assert [args[args.index("-ss") + 1] for args in commands] == ["61.100", "1.100"]
+    run(["-i", str(long_source), "-ss", "61.100", "-t", "2.000", "-map", "0:v:0", "-map", "0:a:0", "-sn",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "192k", str(reference)])
+    for stream in ("0:v:0", "0:a:0"):
+        hashes = [run(["-i", str(path), "-map", stream, "-f", "framemd5", "-"]).splitlines()[10:] for path in (actual, reference)]
+        assert hashes[0] == hashes[1], (stream, "pre-roll changed frames, samples or timestamps")
     print(f"Clip seek media passed: open/closed GOP, MP4/TS, B-frames, exact frames/audio/timestamps, subtitle pixels, silent video and real corruption rejection; {output_dir}")
 
 
@@ -1091,7 +1402,7 @@ def assert_recording_media_with_ffmpeg(output_dir: Path) -> None:
             assert len(pixel) == 3 and pixel[dominant] > 180 and pixel[2 - dominant] < 50, (name, timestamp, pixel)
             pcm = run(["-ss", str(timestamp), "-i", str(output), "-map", "0:a:0", "-t", "0.25", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
             samples = app.struct.unpack("<" + "h" * (len(pcm) // 2), pcm)
-            crossings = sum(a <= 0 < b for a, b in zip(samples, samples[1:])) / (len(samples) / 8000)
+            crossings = sum(a <= 0 < b for a, b in zip(samples, samples[1:], strict=False)) / (len(samples) / 8000)
             assert abs(crossings - expected_frequency) < 15, (name, timestamp, crossings)
     # Reproduce the old byte concatenation and confirm the new validator rejects it.
     broken = output_dir / "old-corrupt-join.ts"
@@ -1268,7 +1579,315 @@ def assert_recording_media_with_ffmpeg(output_dir: Path) -> None:
     print(f"media-check passed: real AVC/HEVC, resolution/frame-rate changes, reversed streams, audio/video timeline and preserved outputs; {output_dir}")
 
 
+def offline_upload_half(folder: Path, interrupt: bool) -> None:
+    state_file = folder / "multipart"
+    cookie, auth = "SESSDATA=test-session; DedeUserID=123; bili_jct=test-csrf", "private-upload-token"
+    parts = []
+    def request(req, timeout):
+        url = app.urllib.parse.urlsplit(req.full_url)
+        query = app.urllib.parse.parse_qs(url.query)
+        headers = dict((k.lower(), v) for k, v in req.header_items())
+        if url.hostname == "member.bilibili.com":
+            assert headers["cookie"] == cookie and req.unredirected_hdrs["Cookie"] == cookie
+            if "preupload" in url.path:
+                assert interrupt, "restarted multipart rather than resuming"
+                reply = {"endpoint": "https://storage.invalid", "upos_uri": "upos://bucket/a.mp4", "auth": auth, "biz_id": 2, "chunk_size": 5}
+            elif "/cover/up" in url.path:
+                reply = {"code": 0, "data": {"url": "https://images.invalid/a.jpg"}}
+            else:
+                reply = {"code": 0, "data": {"bvid": "BV-offline"}}
+        else:
+            assert url.hostname == "storage.invalid" and "cookie" not in headers and req.unredirected_hdrs["X-upos-auth"] == auth
+            if req.method == "PUT":
+                index = int(query["partNumber"][0])
+                if interrupt and index > 2:
+                    assert not getattr(sys, "frozen", False)
+                    threading.Event().wait(10)
+                    raise AssertionError("child was not killed at 50%")
+                assert req.data == bytes([index]) * 5
+                parts.append(index)
+                reply = {}
+            elif "uploadId" in query:
+                assert [p["partNumber"] for p in json.loads(req.data)["parts"]] == [1, 2, 3, 4]
+                reply = {"code": 0, "key": "bucket/a.mp4"}
+            else:
+                assert interrupt
+                reply = {"upload_id": "one-session"}
+        stream = io.BytesIO(json.dumps(reply).encode())
+        stream.status, stream.headers = 200, {"ETag": '"valid"'}
+        return stream
+    def save(blob):
+        assert auth not in blob and cookie not in blob
+        app.write_text_atomic(state_file, blob)
+    def progress(message):
+        if interrupt and "50%" in message:
+            assert sorted(parts) == [1, 2]
+            os._exit(62)
+    client = app.BilibiliUploader(lambda: cookie, multipart=state_file.read_text() if state_file.is_file() else "", save_multipart=save, account_id=7)
+    with patch.object(app.urllib.request, "urlopen", side_effect=request):
+        assert client.upload(folder / "a.mp4", "测试", "", "测试", 1, folder / "a.jpg", progress) == "BV-offline"
+        assert sorted(parts) == [3, 4]
+
+
+def assert_multipart_resume() -> None:
+    if getattr(sys, "frozen", False):
+        return  # The child uses Python source to inject an OS process exit.
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "a.mp4").write_bytes(b"".join(bytes([i]) * 5 for i in range(1, 5)))
+        app.Image.new("RGB", (1280, 720)).save(root / "a.jpg")
+        script = "import sys,self_test;from pathlib import Path;self_test.offline_upload_half(Path(sys.argv[1]),True)"
+        killed = subprocess.run([sys.executable, "-B", "-c", script, folder], cwd=Path(__file__).parent, capture_output=True, timeout=20)
+        assert killed.returncode == 62, killed.stderr.decode(errors="replace")
+        checkpoint = (root / "multipart").read_text()
+        session = json.loads(app.decrypt_cookie(checkpoint))
+        assert checkpoint.startswith("dpapi:") and session["upload_id"] == "one-session" and sorted(session["parts"]) == ["1", "2"]
+        offline_upload_half(root, False)
+        cookie = lambda: "SESSDATA=test-session; DedeUserID=123; bili_jct=test-csrf"
+        saved = []
+        client = app.BilibiliUploader(cookie, multipart=checkpoint, save_multipart=saved.append, account_id=7)
+        def forbidden(req, timeout):
+            assert req.get_method() == "PUT", "403 created another session"
+            raise urllib.error.HTTPError(req.full_url, 403, "expired", {}, io.BytesIO(b"expired"))
+        with patch.object(app.urllib.request, "urlopen", side_effect=forbidden), patch.object(app.time, "sleep", side_effect=AssertionError("retried permission denial")):
+            try:
+                client._upload_video(root / "a.mp4", lambda _: None)
+            except RuntimeError as exc:
+                assert "403" in str(exc) and saved[-1] == ""
+            else:
+                raise AssertionError("expired session used")
+        for other_account in (True, False):
+            if not other_account:
+                (root / "a.mp4").write_bytes(b"different bytes")
+            client = app.BilibiliUploader(cookie, multipart=checkpoint, account_id=8 if other_account else 7)
+            with patch.object(client, "_new_upload_session", side_effect=RuntimeError("fresh session required")) as fresh:
+                try:
+                    client._upload_video(root / "a.mp4", lambda _: None)
+                except RuntimeError:
+                    fresh.assert_called_once()
+                else:
+                    raise AssertionError("different file or account reused old parts")
+
+
+def assert_long_asr_chunks() -> None:
+    import wave
+
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "five-hours.wav"
+        # Low-rate real PCM keeps a five-hour source small. A quiet second
+        # just before the first deadline exercises silence-aware partitioning.
+        rate, total = 16, 18000
+        with wave.open(str(source), "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x00\x40" * (rate * 7188) + bytes(2 * rate * 3) + b"\x00\x40" * (rate * (total - 7191)))
+        settings = app.Settings(audio_type_detection=False)
+        client = app.DashScopeTranscriber(settings)
+        calls, active = [], threading.Barrier(2, timeout=8)
+        def offline(chunk_client, path, progress, duration, vocabulary, *, resume=None, save_resume=None):
+            index = int(path.stem)
+            with wave.open(str(path), "rb") as wav:
+                assert wav.getnframes() / rate == duration <= 7200
+            if len(calls) < 2:
+                calls.append(index)
+                active.wait()
+            else:
+                calls.append(index)
+            if index == 2 and not resume:
+                save_resume({"task_id": "paid-test-task", "timeline": []})
+                raise RuntimeError("offline interruption")
+            if index == 2:
+                assert resume["task_id"] == "paid-test-task"
+            chunk_client.last_metadata = {"provider": "dashscope", "task_id": str(index), "audio_types": [], "cloud_audio_metrics": {"usage_duration_seconds": duration}}
+            chunk_client.last_audio_types = []
+            return [{"start": 0, "end": 1, "text": "开头", "speaker_id": 0, "words": [{"start": .1, "end": .8, "text": "开头"}]},
+                    {"start": duration / 2, "end": duration / 2 + 1, "text": f"中段{index}", "speaker_id": 0},
+                    {"start": duration - 1, "end": duration, "text": "结尾", "speaker_id": 0}]
+        with patch.object(app.DashScopeTranscriber, "_transcribe_one", offline):
+            try:
+                client.transcribe(source, lambda _: None, total)
+            except RuntimeError as error:
+                assert "offline interruption" in str(error)
+            else:
+                raise AssertionError("failed chunk lost")
+            assert 1 in calls and 2 in calls
+            result = client.transcribe(source, lambda _: None, total)
+        jobs = client.last_metadata["asr_chunks"]
+        assert len(jobs) == 3 and 7188 <= (jobs[0]["end"] + jobs[1]["start"]) / 2 <= 7191
+        assert calls.count(1) == 1 and calls.count(2) == 2
+        assert all(0 < left["end"] - right["start"] <= 4 for left, right in zip(jobs, jobs[1:], strict=False))
+        assert result[0]["start"] == 0 and result[-1]["end"] == total
+        assert [s["start"] for s in result] == sorted(s["start"] for s in result)
+        for index, job in enumerate(jobs, 1):
+            middle = next(s for s in result if s["text"] == f"中段{index}")
+            assert middle["start"] == (job["start"] + job["end"]) / 2 and middle["speaker_id"] == f"{index}:0"
+        assert result[0]["words"][0]["start"] == .1 and client.last_metadata["cloud_audio_metrics"]["usage_duration_seconds"] > total
+        def continuous(worker, path, progress, duration, vocabulary, **_options):
+            job = jobs[int(path.stem) - 1]
+            start, end = job["start"], job["end"]
+            worker.last_metadata = {}
+            return [{"start": max(0, a - start), "end": min(duration, a + 10 - start), "text": f"事件{a}", "speaker_id": 0}
+                    for a in range(0, total, 10) if a < end and a + 10 > start]
+        with patch.object(app.DashScopeTranscriber, "_transcribe_one", continuous):
+            complete = client.transcribe(source, lambda _: None)
+        assert [(s["start"], s["end"], s["text"]) for s in complete] == [(a, a + 10, f"事件{a}") for a in range(0, total, 10)]
+        submitted, interrupted = [], []
+        def submit(url, *_):
+            submitted.append(url)
+            return url, {}
+        def poll(task, _progress):
+            if task == "2" and not interrupted:
+                interrupted.append(task)
+                raise RuntimeError("offline poll interrupted")
+            return {"transcripts": [{"sentences": [{"begin_time": 0, "end_time": 500, "text": task, "speaker_id": 0}]}]}
+        with patch.object(app.DashScopeTranscriber, "_upload_audio", side_effect=lambda path, _progress: path.stem), patch.object(
+                app.DashScopeTranscriber, "_submit", side_effect=submit), patch.object(app.DashScopeTranscriber, "_poll", side_effect=poll):
+            try:
+                client.transcribe(source, lambda _: None)
+            except RuntimeError as error:
+                assert "offline poll interrupted" in str(error)
+            else:
+                raise AssertionError("provider interruption lost")
+            assert [s["text"] for s in client.transcribe(source, lambda _: None)] == ["1", "2", "3"]
+            assert sorted(submitted) == ["1", "2", "3"]
+        assert list(Path(folder).iterdir()) == [source]
+
+
+def assert_model_usage_and_formats() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        db = app.Database(Path(folder) / "library.db")
+        db.add_room("123", "测试")
+        rid = db.create_recording("123", "offline", "测试", "fixture.mp4", app.now_text())
+        settings = app.Settings(llm_provider="anthropic", llm_model="offline-claude", anthropic_max_tokens=8192)
+        requests = []
+        def respond(request, timeout):
+            payload = json.loads(request.data)
+            requests.append(payload)
+            usage = {"input_tokens": 9, "output_tokens": 3, "cache_read_input_tokens": 96 if len(requests) > 1 else 0}
+            content = {"content": [{"type": "text", "text": "{}"}], "usage": usage}
+            if "messages" in request.full_url:
+                response = io.BytesIO(json.dumps(content).encode())
+                response.headers = {}
+            else:
+                event = {"choices": [{"delta": {"content": "{}"}, "finish_reason": "stop"}]}
+                usage_event = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 4}}}
+                response = io.BytesIO(("data: " + json.dumps(event) + "\n\ndata: " + json.dumps(usage_event) + "\n\ndata: [DONE]\n").encode())
+                response.headers = {"Content-Type": "text/event-stream"}
+            response.geturl = lambda: request.full_url
+            return response
+        def save(provider, model, usage):
+            db.record_ai_usage(rid, provider, model, usage)
+        with patch.object(app.urllib.request, "urlopen", side_effect=respond):
+            client = app.LLMClient(settings, json_object=True, on_usage=save)
+            for piece in ("一", "二"):
+                assert client.chat(piece, "JSON editorial") == "{}"
+                assert requests[-1]["system"] == [{"type": "text", "text": "JSON editorial", "cache_control": {"type": "ephemeral"}}]
+                assert requests[-1]["max_tokens"] == 8192
+            settings = app.Settings(llm_model="gpt-4o")
+            app.LLMClient(settings, json_object=True, on_usage=save).chat("JSON")
+            assert requests[-1]["response_format"] == {"type": "json_object"} and requests[-1]["stream_options"]["include_usage"]
+            app.LLMClient(settings).chat("纯文本")
+            assert "response_format" not in requests[-1]
+            settings.llm_endpoint = "https://custom.invalid/v1"
+            app.LLMClient(settings, json_object=True).chat("JSON")
+            assert "response_format" not in requests[-1] and "stream_options" not in requests[-1]
+            settings.llm_json_mode = "on"
+            app.LLMClient(settings, json_object=True).chat("JSON")
+            assert "response_format" in requests[-1]
+        with db._connect() as conn:
+            rows = conn.execute("SELECT provider,input_tokens,output_tokens,cache_read_tokens FROM recording_ai_usage WHERE recording_id=? ORDER BY id", (rid,))
+            assert [tuple(row) for row in rows] == [("anthropic", 9, 3, 0), ("anthropic", 9, 3, 96), ("openai", 10, 5, 4)]
+
+
+def assert_parallel_analysis_checkpoints() -> None:
+    settings = app.Settings(llm_model="offline", clip_max_duration=45)
+    settings.llm_piece_workers = 3
+    segments = [{"start": i * 300, "end": i * 300 + 15, "text": f"测试片段{i}"} for i in range(3)]
+    pieces = [app._transcript_text([s]) for s in segments]
+    ready = threading.Barrier(3)
+    last_finished = threading.Event()
+    calls = []
+
+    def respond(prompt, system):
+        if system == app.STREAM_RECAP_SYSTEM:
+            assert prompt.index("回顾0") < prompt.index("回顾1") < prompt.index("回顾2")
+            return "完整回顾"
+        index = next(i for i in range(3) if f"测试片段{i}" in prompt)
+        calls.append(index)
+        ready.wait(3)
+        if index == 0:
+            assert last_finished.wait(3)
+        if index == 2:
+            last_finished.set()
+        return json.dumps({"summary": f"回顾{index}", "highlights": []}, ensure_ascii=False)
+
+    with tempfile.TemporaryDirectory(prefix="streamclip-parallel-pieces-") as folder, \
+            patch.object(app, "_split_text", return_value=pieces), patch.object(app.LLMClient, "chat", side_effect=respond):
+        checkpoint = Path(folder) / "analysis.json"
+        assert app.analyze_transcript(segments, 900, settings, lambda _: None, checkpoint_path=checkpoint) == ("完整回顾", [])
+        assert sorted(calls) == [0, 1, 2]
+        assert set(json.loads(checkpoint.read_text(encoding="utf-8"))["pieces"]) == {"1", "2", "3"}
+        calls.clear()
+        assert app.analyze_transcript(segments, 900, settings, lambda _: None, checkpoint_path=checkpoint) == ("完整回顾", [])
+        assert not calls
+
+    client = app.LLMClient(settings)
+    clock = Mock(return_value=100)
+    sleeping = threading.Event()
+    both_waited = threading.Barrier(2, action=lambda: setattr(clock, "return_value", 117))
+    requests = []
+
+    def issue(history, system, tools):
+        requests.append((history, clock()))
+        if len(requests) == 1:
+            raise app.LLMTransientError("busy", "17")
+        return {"content": "ok"}
+
+    def wait_for_backoff(_seconds):
+        sleeping.set()
+        both_waited.wait(3)
+
+    with patch.object(client, "_generate_once", side_effect=issue), patch.object(app.time, "monotonic", clock), \
+            patch.object(app.time, "sleep", side_effect=wait_for_backoff), app.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client._generate, "first", "", [])
+        assert sleeping.wait(3)
+        second = pool.submit(client._generate, "second", "", [])
+        assert first.result(5) == second.result(5) == {"content": "ok"}
+    assert requests[0] == ("first", 100) and sorted(requests[1:]) == [("first", 117), ("second", 117)]
+
+
 def assert_editorial_highlights() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        db = app.Database(Path(folder) / "profiles.db")
+        for room_id, style in (("11", "shikamochi"), ("12", "documentary")):
+            db.add_room(room_id, room_id)
+            db.update_room_config(room_id, editorial_profile=style)
+        room_a, room_b = db.get_room("11"), db.get_room("12")
+        segments = [{"start": 0, "end": 30, "text": "这是本场直播的完整一段介绍。"}]
+        for room in (room_a, room_b):
+            with patch.object(app.LLMClient, "chat", return_value='{"summary":"介绍","highlights":[]}') as chat:
+                app.analyze_transcript(segments, 30, app.Settings(llm_model="test"), lambda _: None,
+                                       editorial_profile=room["editorial_profile"])
+                prompt = chat.call_args_list[0].args[1]
+                assert ("BV1814X6iEh4" in prompt) == (room is room_a)
+                assert ("校准麦克风" in prompt) == (room is room_b)
+        candidate = {"start": 0, "end": 30, "title": "测试", "reason": "核对", "source": "llm"}
+        packaged = app.build_publish_package({"duration": 30}, [candidate], segments, [], app.Settings(), room_b)["candidates"][0]
+        assert packaged["editorial_profile"] == "documentary" and packaged["editorial_prompt_version"] == 1
+        assert "知识分享" in packaged["tags"] and packaged["category_suggestion"] == app.EDITORIAL_PROFILES["documentary"]["category"]
+        with db._connect() as conn:
+            assert next(row[4] for row in conn.execute("PRAGMA table_info(uploads)") if row[1] == "tid") == str(app.DEFAULT_PUBLISH_TID)
+            conn.execute("ALTER TABLE uploads RENAME COLUMN tid TO original_tid")
+            conn.execute("ALTER TABLE uploads ADD COLUMN tid INTEGER NOT NULL DEFAULT 17")
+            conn.execute("ALTER TABLE uploads DROP COLUMN original_tid")
+            conn.execute("PRAGMA user_version=3")
+        rid = db.create_recording("11", "legacy", "", "", "2026-11-27")
+        cid = db.create_clip(rid, "旧切片", 1, 2, "old.mp4")
+        upload = db.create_upload(cid, "原题", "", "", 17)
+        db = app.Database(db.path)
+        assert db.get_upload(upload)["tid"] == 17
+        with db._connect() as conn:
+            conn.execute("INSERT INTO uploads(clip_id,created_at,updated_at) VALUES(?,?,?)", (cid, "", ""))
+            assert conn.execute("SELECT tid FROM uploads ORDER BY id DESC LIMIT 1").fetchone()[0] == app.DEFAULT_PUBLISH_TID
     """Model failures and raw ASR windows must never become finished titles."""
     segments = [
         {"start": 100.25, "end": 111.4, "text": "网易云里搜不到这首歌，观众在问怎么听。", "audio_type": "speech"},
@@ -1290,7 +1909,8 @@ def assert_editorial_highlights() -> None:
             {"start": 136, "end": 146, "text": segments[-1]["text"]},
         ],
     }
-    settings = app.Settings(llm_model="offline-editor-test", max_highlights=24)
+    # These scripted responses check per-piece repair and resume in a known order.
+    settings = app.Settings(llm_model="offline-editor-test", max_highlights=24, llm_piece_workers=1)
     valid = app.validate_editorial_highlights([candidate], segments, 180, "测试主播")
     assert len(valid) == 1 and valid[0]["end"] == 146.75
     assert valid[0]["title_candidates"] == titles
@@ -1322,6 +1942,11 @@ def assert_editorial_highlights() -> None:
     assert packaged["confidence"] == enriched[0]["confidence"] == candidate["confidence"]
     assert packaged["render_interval"] == {"start": 100, "end": 146.75}
     assert app.build_title_candidates("用户填写的标题", "测试主播") == ["【测试主播】用户填写的标题"]
+    assert app.clean_publish_title("\u200b\u200d\u202e") == "直播切片"
+    assert app.clean_publish_title("书\u200d名\u202e！") == "书名！"
+    assert app.clean_publish_title("🧑🏽‍💻 ❤️‍🔥") == "🧑🏽‍💻 ❤️‍🔥"
+    assert app.clean_publish_title("字" * 78 + "👩‍💻") == "字" * 78 + "👩"
+    assert app.build_title_candidates("\u200b", "主播", ["真实标题"]) == ["【主播】真实标题"]
     assert app.build_title_candidates(titles[0], "测试主播", [titles[0], titles[1], None]) == titles[:2]
 
     invalid_candidates = [
@@ -1363,6 +1988,33 @@ def assert_editorial_highlights() -> None:
     unsafe = app.normalize_highlights([{**candidate, "title_candidates": [None, {"title": "wrong"}, "正常候选"], "title_evidence": [{"start": float("inf"), "end": 150, "text": "bad"}]}], 180)[0]
     assert unsafe["title_candidates"] == ["正常候选"] and unsafe["title_evidence"] == []
 
+    quote = segments[-1]["text"]
+    verbatim = {**candidate, "title": quote + "【测试主播Live】", "title_candidates": []}
+    assert not app.validate_editorial_highlights([verbatim], segments, 180, "测试主播", editorial_profile="documentary")
+    quoted = app.validate_editorial_highlights([verbatim], segments, 180, "测试主播", editorial_profile="vcircle")
+    assert quoted[0]["title"] == "【测试主播】" + quote
+    for bad in (segments[1]["text"], quote[2:], "主播说“这辈子都不会唱了”"):
+        assert not app.validate_editorial_highlights([{**verbatim, "title": bad}], segments, 180, "测试主播", editorial_profile="vcircle")
+    singing = [*segments[:-1], {**segments[-1], "audio_type": "music"}]
+    assert not app.validate_editorial_highlights([verbatim], singing, 180, "测试主播", editorial_profile="vcircle")
+    challenge = "说好让他自己来唱，怎么你把副歌唱了？"
+    aside = "不会唱（指主歌）"
+    singing_talk = [
+        {"start": 100, "end": 102, "text": "小松绿不会唱这个。"},
+        {"start": 122, "end": 125, "text": "不太会主歌的部分，副歌会唱。"},
+    ]
+    draft = {**candidate, "end": 125, "title": challenge, "title_candidates": [challenge, aside],
+             "cover_text": "直接拖到副歌", "title_evidence": singing_talk}
+    checked = app.validate_editorial_highlights([draft], singing_talk, 180, "小松绿", editorial_profile="vcircle")
+    assert checked[0]["title_candidates"] == ["【小松绿】" + aside]
+    wrapped = {"copies": [{"id": 1, "title_candidates": [aside], "cover_text": "不会唱\n指主歌"}]}
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps(wrapped, ensure_ascii=False)):
+        fixed = app.polish_highlight_copy(checked, singing_talk, 180, settings, lambda _: None, "小松绿")
+    assert fixed[0]["title"] == "【小松绿】" + aside and fixed[0]["cover_text"] == draft["cover_text"]
+    assert app.validate_editorial_highlights([draft], singing_talk, 180, editorial_profile="documentary")[0]["title"] == challenge
+    actual = [{**singing_talk[0], "text": challenge}, singing_talk[1]]
+    assert app.validate_editorial_highlights([{**draft, "title_evidence": actual}], actual, 180, editorial_profile="vcircle")[0]["title"] == challenge
+    assert app.validate_editorial_highlights([{**draft, "title_candidates": []}], singing_talk, 180, editorial_profile="vcircle"), "a sole draft still needs copy review"
     # Lyrics marked as speech are an observed ASR failure, not an audio filter
     # setting that should secretly decide whether they are worth publishing.
     lyrics = [{"start": 250, "end": 280, "text": "秋风掠过落叶，下暮色红颜，岂难。", "audio_type": "speech"}]
@@ -1375,21 +2027,24 @@ def assert_editorial_highlights() -> None:
             return json.dumps({"copies": [{"id": 1, "title_candidates": titles, "cover_text": candidate["cover_text"]}]}, ensure_ascii=False)
         if "本轮为最终主编复核" in system:
             assert segments[2]["text"] in prompt, "review needs the intervening transcript, not only selected quotes"
+            assert titles[1] in prompt and titles[2] in prompt, "the editor must see alternatives to the first draft"
             # This fixture verifies the publishing contract, not topic quality.
-            return json.dumps({"selected": [{**candidate, "id": 1, "watch_reason": "格式回归的合成选题"}], "rejected": [], "reason": "格式回归"}, ensure_ascii=False)
+            return json.dumps({"selected": [{**candidate, "id": 1, "watch_reason": "格式回归的合成选题", "fun_score": 7}], "rejected": [], "reason": "格式回归"}, ensure_ascii=False)
         return json.dumps({"summary": "合成回顾", "highlights": [candidate]}, ensure_ascii=False)
     with patch.object(app.LLMClient, "chat", side_effect=chat):
         summary, selected = app.analyze_transcript(input_segments, 300, settings, messages.append, source_name="测试主播")
     assert summary == "合成回顾" and len(selected) == 1 and selected[0]["source"] == "llm"
     assert selected[0]["title_candidates"] == titles
-    assert "测试主播" in prompts[0][0] and "412141275" in prompts[0][1]
+    assert "测试主播" in prompts[0][0] and "粗切" in prompts[0][1] and "412141275" not in prompts[0][1]
+    assert "412141275" in app.editorial_prompt("shikamochi") and "粗切" not in app.editorial_prompt("shikamochi"), "older profiles keep their shared rules"
+    assert all("{" + key not in app.editorial_prompt(name) for name in app.EDITORIAL_PROFILES for key in ("selection", "cut_rule", "title_rule")), "every template placeholder must be filled"
     assert "纯歌词" in prompts[0][1] and "title_evidence" in prompts[0][1]
     settings.recap_template = "自定义回顾：{transcript}"
     with patch.object(app.LLMClient, "chat", side_effect=chat):
         app.analyze_transcript(segments, 180, settings, messages.append, source_name="测试主播")
     assert "自定义回顾" in prompts[-3][0] and "title_evidence" in prompts[-3][1]
     assert len(prompts) == 6, "even a single candidate below the budget must receive editorial and copy review"
-    rewritten = {**candidate, "id": 1, "title": "【测试主播】伴奏去哪找？换个平台试试", "title_candidates": ["【测试主播】伴奏去哪找？换个平台试试"], "cover_text": "找不到伴奏\n换个平台试试", "watch_reason": "合成文案修改回归"}
+    rewritten = {**candidate, "id": 1, "title": "【测试主播】伴奏去哪找？换个平台试试", "title_candidates": ["【测试主播】伴奏去哪找？换个平台试试"], "cover_text": "找不到伴奏\n换个平台试试", "watch_reason": "合成文案修改回归", "fun_score": 7}
     response = {"selected": [rewritten], "rejected": [], "reason": "合成修改"}
     with patch.object(app.LLMClient, "chat", return_value=json.dumps(response, ensure_ascii=False)):
         edited = app.curate_highlights(valid, 180, settings, messages.append, segments, "测试主播")
@@ -1401,7 +2056,7 @@ def assert_editorial_highlights() -> None:
         polished = app.polish_highlight_copy(valid, segments, 180, settings, messages.append, "测试主播")
     assert polished[0]["title"] == rewritten["title"] and polished[0]["cover_text"] == "找不到伴奏"
     assert all(polished[0][key] == valid[0][key] for key in ("start", "end", "title_evidence")), "copy review cannot recut or replace evidence"
-    for bad_copy in [{"copies": []}, {"copies": copy_result["copies"] * 2}, {"copies": [{"id": True}]}, {"copies": [{"id": 1, "title_candidates": ["过长" * 20], "cover_text": rewritten["cover_text"]}]}, {"copies": [{"id": 1, "title_candidates": rewritten["title_candidates"], "cover_text": "单行过长应该精简再提供"}]}]:
+    for bad_copy in [{"copies": []}, {"copies": copy_result["copies"] * 2}, {"copies": [{"id": True}]}, {"copies": [{"id": 1, "title_candidates": ["过长" * 21], "cover_text": rewritten["cover_text"]}]}, {"copies": [{"id": 1, "title_candidates": rewritten["title_candidates"], "cover_text": "单行过长应该精简再提供"}]}]:
         with patch.object(app.LLMClient, "chat", return_value=json.dumps(bad_copy, ensure_ascii=False)):
             try:
                 app.polish_highlight_copy(valid, segments, 180, settings, messages.append)
@@ -1442,12 +2097,34 @@ def assert_editorial_highlights() -> None:
     # applies to its priority order, not whichever event happened first.
     later_segments = [{**segment, "start": segment["start"] + 200, "end": segment["end"] + 200} for segment in segments]
     later = {**candidate, "start": 300, "end": 346, "title_evidence": [{**quote, "start": quote["start"] + 200, "end": quote["end"] + 200} for quote in candidate["title_evidence"]]}
-    preferred = {**later, "id": 2, "watch_reason": "合成的较强后段事件"}
+    preferred = {**later, "id": 2, "watch_reason": "合成的较强后段事件", "fun_score": 7}
     with patch.object(app.LLMClient, "chat", return_value=json.dumps({"selected": [preferred, rewritten], "rejected": [], "reason": "后段更值得看"}, ensure_ascii=False)) as review:
         capped = app.curate_highlights([candidate, later], 400, app.replace(settings, max_auto_clips=1), messages.append, segments + later_segments)
         assert [item["start"] for item in capped] == [300]
         assert capped[0]["editorial_review"]["selected_count"] == 1
         assert "最多保留1条" not in review.call_args.args[0]
+    for score in (None, False, "9", 8.5, 11):
+        result = {"selected": [{**preferred, "fun_score": score}, rewritten], "rejected": [], "reason": "检查评分"}
+        with patch.object(app.LLMClient, "chat", return_value=json.dumps(result)):
+            scored = app.curate_highlights([candidate, later], 400, settings, messages.append, segments + later_segments)
+        assert [item["start"] for item in scored] == [100] and scored[0]["editorial_review"]["selected_count"] == 1
+    unscored = {key: value for key, value in rewritten.items() if key != "fun_score"}
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps({**response, "selected": [unscored]})) as review:
+        documentary = app.curate_highlights(valid, 180, settings, messages.append, segments, editorial_profile="documentary")
+        assert len(documentary) == 1 and "fun_score" not in review.call_args.args[0]
+        try:
+            app.curate_highlights(valid, 180, settings, messages.append, segments)
+        except RuntimeError as exc:
+            assert "评分" in str(exc)
+        else:
+            raise AssertionError("missing V-circle scores silently cleared a previous analysis")
+    # A stated fun score below six drops an item; higher scores lead the cap.
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps({"selected": [{**preferred, "fun_score": 5}, rewritten], "rejected": [], "reason": "后段平淡"}, ensure_ascii=False)):
+        scored = app.curate_highlights([candidate, later], 400, settings, messages.append, segments + later_segments)
+        assert [item["start"] for item in scored] == [100] and scored[0]["editorial_review"]["selected_count"] == 1
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps({"selected": [{**preferred, "fun_score": 6}, {**rewritten, "fun_score": 9}], "rejected": [], "reason": "前段更有梗"}, ensure_ascii=False)):
+        ranked = app.curate_highlights([candidate, later], 400, app.replace(settings, max_auto_clips=1), messages.append, segments + later_segments)
+        assert [item["start"] for item in ranked] == [100] and ranked[0]["editorial_review"]["fun_score"] == 9
     with patch.object(app.LLMClient, "chat", return_value=json.dumps({"selected": [preferred, rewritten], "rejected": [], "reason": "两个事件都有独立内容"}, ensure_ascii=False)):
         all_selected = app.curate_highlights([candidate, later], 400, app.replace(settings, max_auto_clips=0), messages.append, segments + later_segments)
         assert [item["start"] for item in all_selected] == [100, 300], "duration must not silently cap a short recording at one clip"
@@ -1614,7 +2291,9 @@ def assert_editorial_highlights() -> None:
         if system.startswith("你是中文切片文案编辑"):
             stages.append("copy")
             item = json.loads(prompt.split("\n", 1)[1])[0]
-            assert item["reason"] == candidate["reason"] and item["watch_reason"] == rewritten["watch_reason"]
+            assert "reason" not in item and "watch_reason" not in item and "title" not in item
+            assert list(item).index("transcript") < list(item).index("title_candidates")
+            assert item["title_candidates"] == rewritten["title_candidates"]
             assert item["title_evidence"] == candidate["title_evidence"]
             return json.dumps(copy_result, ensure_ascii=False)
         stages.append("segment")
@@ -1625,7 +2304,7 @@ def assert_editorial_highlights() -> None:
     assert summary == full_recap and len(selected) == 1
     assert selected[0]["cover_text"] == "找不到伴奏"
     for outcome in ("  ", TimeoutError("merge unavailable"), app.TaskCancelled("cancel merge")):
-        def unavailable_merge(prompt, system=""):
+        def unavailable_merge(prompt, system="", *, outcome=outcome):
             if system.startswith("你是直播回顾编辑"):
                 if isinstance(outcome, Exception):
                     raise outcome
@@ -1643,6 +2322,30 @@ def assert_editorial_highlights() -> None:
     adjacent = [{"start": 0, "end": 50, "score": 90, "source": "llm"}, {"start": 52, "end": 100, "score": 85, "source": "llm"}]
     assert len(app.select_highlights(adjacent, 180, 24)) == 2
 
+    # A small publishing limit must not stop the editor from seeing adjacent jokes.
+    talk = [{**seg, "speaker_id": i % 2} for i, seg in enumerate(segments + later_segments)]
+    trial = [{**candidate, "confidence": .99, "score": 6}, {**later, "confidence": .71, "score": 9}]
+    decisions = {"selected": [rewritten, {**preferred, "fun_score": 9}], "rejected": [], "reason": "后段更有梗"}
+    final = {"copies": [{"id": 1, "title_candidates": ["太短", quote + "【测试主播】"], "cover_text": "换个平台试试"}]}
+    replies = [{"summary": "两段", "highlights": trial}, decisions, final]
+    with patch.object(app.LLMClient, "chat", side_effect=[json.dumps(r) for r in replies]) as chat:
+        _, best = app.analyze_transcript(talk, 1200, app.replace(settings, max_highlights=1, recap_template=""),
+                                         messages.append, source_name="测试主播")
+    assert [item["start"] for item in best] == [300] and best[0]["score"] == 90 and best[0]["confidence"] == .71
+    assert best[0]["title_candidates"] == ["【测试主播】" + quote]
+    assert "00:01:40.250 - 00:01:51.400" in chat.call_args_list[0].args[0]
+    assert "最多8条" in chat.call_args_list[0].args[0] and '"speaker_id": 0' in chat.call_args_list[1].args[0]
+    copy_input = json.loads(chat.call_args_list[2].args[0].split("\n", 1)[1])[0]["transcript"]
+    assert "说话人0" in copy_input and "00:05:00" in copy_input and "00:01:40" not in copy_input
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps(decisions)):
+        selected = app.curate_highlights(trial, 1200, settings, messages.append, talk)
+        assert app.select_publish_candidates(selected, 1)[0]["start"] == 300
+    overlap = {**decisions, "selected": [rewritten, {**rewritten, "id": 2, "fun_score": 9}]}
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps(overlap)):
+        unique = app.curate_highlights([candidate, candidate], 180, settings, messages.append, segments)
+    assert len(unique) == 1 and unique[0]["editorial_review"]["fun_score"] == 9
+    assert unique[0]["editorial_review"]["selected_count"] == 1
+
     with tempfile.TemporaryDirectory(prefix="liveclip-editorial-") as folder:
         root = Path(folder)
         source = root / "sample.mp4"
@@ -1653,11 +2356,12 @@ def assert_editorial_highlights() -> None:
         service = app.RecorderService(app.Settings(base_dir=str(root), auto_slice=True), db, app.queue.Queue())
         try:
             record = db.get_recording(record_id)
-            with patch.object(service, "_create_clip_sync", side_effect=RuntimeError("synthetic render failure")):
+            with patch.object(service, "_schedule_task", side_effect=lambda tid, job: job()), patch.object(service, "_create_clip_sync", side_effect=RuntimeError("synthetic render failure")):
                 service._auto_slice(record, valid)
             tasks = db.list_tasks()
             assert len(tasks) == 1 and tasks[0]["status"] == "error" and "synthetic render failure" in tasks[0]["error"]
-            db.update_task(tasks[0]["id"], status="running")
+            db.update_task(tasks[0]["id"], status="queued")
+            assert db.claim_task(tasks[0]["id"])
             service._auto_slice(record, valid)
             assert db.get_task(tasks[0]["id"])["status"] == "running", "a duplicate request must not take ownership of another running render"
             with patch.object(service, "_create_clip_sync", side_effect=AssertionError("unedited candidate must not render")):
@@ -1695,12 +2399,14 @@ def assert_editorial_highlights() -> None:
                 service._create_clip_task(updated_payload, updated_id)
                 assert render.call_args.args[-1]["cover_text"] == "找不到伴奏"
                 assert db.get_task(updated_id)["status"] == "complete"
-            with patch.object(service, "_create_clip_sync", return_value=123) as render, patch.object(service, "enqueue_upload"):
+            with patch.object(service, "_schedule_task", side_effect=lambda tid, job: job()), patch.object(service, "_create_clip_sync", return_value=123) as render, patch.object(service, "enqueue_upload"):
                 service._auto_slice(record, [saved])
                 service._auto_slice(record, [saved])
-                assert render.call_count == 1, "unchanged automatic copy must reuse the completed task"
+                assert render.call_count == 2, "a completed task without its clip must be regenerated"
                 service._auto_slice(record, [{**saved, "cover_text": "换个平台试试"}])
-                assert render.call_count == 2, "a cover-only edit must reach rendering instead of the old task cache"
+                assert render.call_count == 3, "a cover-only edit must reach rendering instead of the old task cache"
+                service._auto_slice(record, [{**saved, "editorial_profile": "documentary"}])
+                assert render.call_count == 4, "switching layout must not reuse the previous cover"
         finally:
             service.stop()
     print("Editorial highlight checks passed: grounded titles and covers survive packaging, no lyric/filler quota, timeouts fail, cancellation propagates and failed render jobs finish as errors")
@@ -1744,6 +2450,11 @@ def assert_hikami_glossary_workflow() -> None:
         assert original[0]["text"] == "鱼啾叫鱼啾"
         assert corrected[0]["text"] == "羽啾chu2u叫羽啾chu2u" and corrected[0]["speaker_id"] == "0"
         assert report["applied_terms"] == ["鱼啾"] and report["changed_segments"] == 1
+        store.import_text("names", "| 鹿饼 | 鹿饼 | 人名 |\n| 饼 | 月饼 | 名词 |", "markdown")
+        names = store.entries("names")
+        protected, details = hg.corrected_segments([{"text": "鹿饼和饼"}], names)
+        assert protected == [{"text": "鹿饼和月饼"}] and details["applied_terms"] == ["饼"]
+        assert hg.correct_recap("鹿饼和月饼", names) == "鹿饼和月饼"
         rules = [("AI", "人工智能"), ("鱼啾们", "粉丝们"), ("鱼啾", "羽啾")]
         assert hg.correct_text("MAIL AI 鱼啾们 鱼啾", rules)[0] == "MAIL 人工智能 粉丝们 羽啾"
         for canonical in ("小岁岁", "主播小岁", "主播小岁同学"):
@@ -1752,6 +2463,18 @@ def assert_hikami_glossary_workflow() -> None:
             assert hg.correct_text(f"小岁和{canonical}", rules) == (expected, ["小岁"])
             assert hg.correct_text(expected, rules) == (expected, [])
         assert hg.correct_text("甲和乙", [("甲", "乙"), ("乙", "丙")]) == ("乙和丙", ["乙", "甲"])
+        store.upsert("", "甲", "乙")
+        store.upsert("chains", "乙", "丙")
+        chain = store.entries("chains", merged=True)
+        changed, _ = hg.corrected_segments([{"text": "甲和乙"}], chain)
+        assert changed[0]["text"] == hg.correct_recap("甲和乙", chain) == "丙和丙"
+        assert hg.correct_recap(changed[0]["text"], chain) == changed[0]["text"]
+        invalid(lambda: store.import_text("", '[{"term":"丙","canonical":"甲"}]', "json"))
+        assert all(entry["term"] != "丙" for entry in store.entries(""))
+        legacy_cycle = [{"term": term, "canonical": canonical, "enabled": True}
+                        for term, canonical in [("甲", "乙"), ("乙", "甲"), ("丙", "丁")]]
+        assert hg.correct_recap("甲乙丙", legacy_cycle) == "甲乙丁"
+        store.change_entries("", [e["id"] for e in store.entries("") if e["term"] == "甲"], "delete")
         content = '> 鱼啾原话\n▶ 鱼啾弹幕\n鱼啾说“鱼啾”与「鱼啾」及"鱼啾"。\n'
         assert hg.correct_recap(content, entries) == '> 鱼啾原话\n▶ 鱼啾弹幕\n羽啾chu2u说“鱼啾”与「鱼啾」及"鱼啾"。\n'
         marked = '> 鱼啾[应为： 羽啾chu2u ]\n鱼啾[应为:羽啾chu2u]和粉丝[应为：宇宙猫][应为： ]'
@@ -1792,7 +2515,9 @@ def assert_hikami_glossary_workflow() -> None:
         invalid(lambda: store.approve("2138961136", [rejected]))
         foreign = store.upsert_candidate("2", "5", {**item, "canonical": "另一个主播的候选"})
         invalid(lambda: store.approve("2138961136", [foreign]))
-        pending_id = store.upsert_candidate("2138961136", "6", {**item, "canonical": "本主播新候选"})
+        proposal = {**item, "term": "本主波新候选", "canonical": "本主播新候选"}
+        pending_id = store.upsert_candidate("2138961136", "6", proposal)
+        store.upsert_candidate("2138961136", "7", proposal)
         wrong_response = json.dumps([{"id": foreign, "canonical": "越范围修改", "confidence": 1.0}])
         invalid(lambda: hg.Discoverer(store, lambda *_: wrong_response, lambda _: None).review("2138961136"))
         assert store.candidates("2138961136")[0]["id"] == pending_id
@@ -1800,8 +2525,9 @@ def assert_hikami_glossary_workflow() -> None:
         prompts = []
         def discover_chat(prompt, system):
             prompts.append((prompt, system))
-            return json.dumps({"items": [{**item, "canonical": "发现流程测试词"}]}, ensure_ascii=False)
-        assert hg.Discoverer(store, discover_chat, lambda _: None).discover("2138961136", "7", original) == 1
+            return json.dumps({"items": [{**item, "term": "册试词", "canonical": "测试词"}]}, ensure_ascii=False)
+        discovery_source = [*original, {"start": 3.0, "end": 4.0, "text": "册试词"}]
+        assert hg.Discoverer(store, discover_chat, lambda _: None).discover("2138961136", "7", discovery_source) == 1
         assert "鱼啾叫鱼啾" in prompts[0][0] and "宇宙猫" in prompts[0][0] and "梗、口头禅" in prompts[0][1]
         assert len(hg.discovery_chunks([{"start": i, "end": i+1, "text": "测"*4000} for i in range(30)])) == 8
         invalid(lambda: hg.parse_ai_json('{"items":[NaN]}'))
@@ -1917,25 +2643,29 @@ def assert_streamer_knowledge() -> None:
         migrated = hg.build_streamer_knowledge(channel, "手写资料\n\n## AI 公开资料整理 · 旧时间\n旧的错误事实", chat, lambda _: None)
         for note in (draft, updated, migrated):
             assert note.count(hg.KNOWLEDGE_HEADER) == 1 and note.endswith(hg.KNOWLEDGE_MANUAL + "手写资料")
+            manual, article_summary = hg.knowledge_parts(note)
+            assert manual == "手写资料" and hg.knowledge_note(manual, article_summary) == note
             assert summary in note and url in note and "旧的错误事实" not in note
             assert "待核实资料" not in note and "暂无可用记录" not in note
         for model_result in ({"matches_streamer": False, "summary": ""}, {"matches_streamer": "true", "summary": summary}, {}, {"matches_streamer": True, "summary": ""}, {"matches_streamer": True, "summary": "字" * 6001}):
             try:
-                hg.build_streamer_knowledge(channel, old, lambda *_: json.dumps(model_result), lambda _: None)
+                hg.build_streamer_knowledge(channel, old, lambda *_, model_result=model_result: json.dumps(model_result), lambda _: None)
             except ValueError:
                 pass
             else:
                 raise AssertionError("不匹配或无效摘要必须拒绝")
     for bad in ("<html>访问验证，请启用JavaScript</html>", '<title>不存在</title><div class="mw-parser-output"><div class="noarticletext">尚无此页面</div></div>', '<title>同名</title><div class="mw-parser-output"><div class="disambigbox">同名角色列表</div></div>', '<title>过长</title><div class="mw-parser-output">' + "字" * 60001 + '</div>', "x" * 3000001):
-        with patch.object(hg.urllib.request, "build_opener", return_value=type("Transport", (), {"open": staticmethod(lambda *_args, **_kwargs: Response(bad.encode("utf-8")))})()):
-            with patch.object(hg, "parse_ai_json") as model_parse:
-                try:
-                    hg.build_streamer_knowledge(channel, old, chat, lambda _: None)
-                except ValueError:
-                    pass
-                else:
-                    raise AssertionError("不可读、缺失、消歧义或超长正文不得生成摘要")
-                model_parse.assert_not_called()
+        with (
+            patch.object(hg.urllib.request, "build_opener", return_value=type("Transport", (), {"open": staticmethod(lambda *_args, bad=bad, **_kwargs: Response(bad.encode("utf-8")))})()),
+            patch.object(hg, "parse_ai_json") as model_parse,
+        ):
+            try:
+                hg.build_streamer_knowledge(channel, old, chat, lambda _: None)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("不可读、缺失、消歧义或超长正文不得生成摘要")
+            model_parse.assert_not_called()
     with patch.object(hg.urllib.request, "build_opener") as build:
         build.return_value.open.side_effect = urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         try:
@@ -1950,8 +2680,37 @@ def assert_streamer_knowledge() -> None:
 def assert_hikami_search_transport() -> None:
     import hikami_glossary as hg
     settings = app.Settings(llm_endpoint="https://llm.invalid/v1", llm_model="offline-test", llm_api_key="model-test-key", mcp_enabled=True, brave_api_key="search-test-key")
+    spoken = r"本地文件 Q:\Synthetic\recording.mp4，密钥 model-test-key"
+    chat = "记住这个梗！https://example.invalid/chat 联系 offline@example.invalid，微信号 abcdef99"
+    events = [{"offset": 5, "text": chat, "uname": "观众"}]
+    with patch.object(app.LLMClient, "_generate", return_value={"content": '{"summary":"回顾","highlights":[]}'}) as generate:
+        summary, _ = app.analyze_transcript([{"start": 0, "end": 15, "text": spoken}], 15,
+                                            settings, lambda _: None, events)
+        assert summary.startswith("回顾") and events[0]["text"] == chat
+        prompt = generate.call_args_list[0].args[0][0]["content"]
+        assert "这个梗" in prompt
+        for private in ("model-test-key", "recording.mp4", "example.invalid", "abcdef99"):
+            assert private not in prompt, private
+    with patch.object(app.urllib.request, "urlopen") as blocked:
+        for query in ("A" * 161, settings.llm_api_key, "联系 offline@example.invalid"):
+            try:
+                hg.SearchTools(settings).call("web_search", json.dumps({"query": query}))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("private or overlong search accepted")
+        blocked.assert_not_called()
     requests, payloads = [], []
     tool_call = {"id": "call-1", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"羽啾chu2u B站","count":99}'}}
+    toolkit = hg.SearchTools(settings)
+    batches = [{"tool_calls": [dict(tool_call, id=f"q-{i}") for i in range(count)]} for count in (5, 4)]
+    with patch.object(toolkit, "call", return_value="公开术语") as search:
+        try:
+            hg.run_with_tools(Mock(side_effect=batches), [{"role": "user", "content": "术语"}], toolkit, 3, lambda _: None)
+        except RuntimeError as exc:
+            assert "8 次查询上限" in str(exc) and search.call_count == 5
+        else:
+            raise AssertionError("per-chat query budget bypassed by multiple tool batches")
     search_error = False
     model_call_count = 0
 
@@ -2028,7 +2787,7 @@ def assert_hikami_recording_flow() -> None:
         root = Path(folder)
         source = root / "鱼啾.wav"
         source.write_bytes(b"synthetic test source")
-        settings = app.Settings(base_dir=str(root), dashscope_api_key="asr-test", llm_model="offline-test", auto_slice=False)
+        settings = app.Settings(base_dir=str(root), dashscope_api_key="asr-test", llm_model="offline-test", llm_piece_workers=1, auto_slice=False)
         db = app.Database(root / "app.db")
         db.glossary.save_channel("2138961136", "羽啾chu2u", "1727074031")
         db.glossary.upsert("2138961136", "鱼啾", "羽啾chu2u", "人名")
@@ -2046,11 +2805,16 @@ def assert_hikami_recording_flow() -> None:
             captured.append((prompt, system))
             if "术语发现助手" in system:
                 assert "鱼啾今天来了" in prompt
-                return '{"items":[{"term":"测试新词","canonical":"测试新词","category":"梗","confidence":0.8,"occurrence_count":2,"reason":"合成候选"}]}'
+                return '{"items":[{"term":"测试转写","canonical":"测试新词","category":"梗","confidence":0.8,"occurrence_count":2,"reason":"合成候选"}]}'
             assert "羽啾chu2u今天来了" in prompt and "宇宙猫" in prompt
             return '{"summary":"鱼啾今天来了。小岁提到小岁岁。[应为：羽啾chu2u]","highlights":[]}'
         try:
             with patch.object(service.ffmpeg, "extract_audio", side_effect=lambda source, target: target.write_bytes(b"synthetic audio")), patch.object(app.Transcriber, "transcribe", side_effect=transcribe), patch.object(app.LLMClient, "chat", side_effect=chat):
+                with patch.object(service, "_start_glossary_job") as discovery:
+                    service._analyze_recording(record_id)
+                    discovery.assert_not_called()
+                assert not db.glossary.candidates("2138961136")
+                settings.auto_discover_terms = True
                 service._analyze_recording(record_id)
                 deadline = time.monotonic() + 5
                 while service._glossary_jobs and time.monotonic() < deadline:
@@ -2058,7 +2822,9 @@ def assert_hikami_recording_flow() -> None:
                 assert not service._glossary_jobs
             saved = json.loads(source.with_suffix(".transcript.json").read_text(encoding="utf-8"))
             assert saved["segments"] == transcripts
-            assert "鱼啾" in source.with_suffix(".transcript.srt").read_text(encoding="utf-8")
+            subtitle = source.with_suffix(".transcript.srt").read_text(encoding="utf-8")
+            assert "羽啾chu2u今天来了" in subtitle and "鱼啾" not in subtitle
+            assert "00:00:00,000 --> 00:00:08,000" in subtitle
             assert "羽啾chu2u" in source.with_suffix(".transcript.corrected.txt").read_text(encoding="utf-8")
             assert "羽啾chu2u" in db.get_recording(record_id)["summary"]
             assert "[应为" not in db.get_recording(record_id)["summary"]
@@ -2101,7 +2867,7 @@ def assert_hikami_recording_flow() -> None:
                 assert not checkpoint.exists(), "committed analysis must clear its checkpoint so explicit reruns stay fresh"
         finally:
             service.stop()
-    print("Hikami recording checks passed: hotwords reach ASR, recap gets corrected text, original SRT retained and candidates remain pending")
+    print("Hikami recording checks passed: corrected SRT, original transcript retained and opt-in discovery")
 
 
 def assert_clip_deletion() -> None:
@@ -2146,11 +2912,23 @@ def assert_clip_deletion() -> None:
             shared = db.create_clip(rid, "共用文件", 0, 3, str(video))
             blocked("仍被其他切片")
             with db._connect() as conn:
+                conn.execute("UPDATE clips SET path=? WHERE id=?", (str(video.with_suffix(".mkv")), shared))
+            blocked("仍被其他切片")
+            with db._connect() as conn:
+                conn.execute("UPDATE clips SET path=?,thumbnail_path=? WHERE id=?",
+                             (str(unrelated), video.with_suffix(".jpg").name, shared))
+            blocked("仍被其他切片")
+            with db._connect() as conn:
                 conn.execute("UPDATE clips SET deleted=1 WHERE id=?", (shared,))
                 conn.execute("UPDATE clips SET path=? WHERE id=?", (str(source), cid))
             blocked("仍被其他切片或录播")
             with db._connect() as conn:
-                conn.execute("UPDATE clips SET path=? WHERE id=?", (str(video), cid))
+                conn.execute("UPDATE clips SET path=?,thumbnail_path=? WHERE id=?", (str(video), str(unrelated), cid))
+            imported, _ = db.create_task("media_import", "imported-clip", {"source": str(video)})
+            db.update_task(imported, "complete")
+            blocked("原始素材")
+            with db._connect() as conn:
+                conn.execute("UPDATE tasks SET payload_json='{}' WHERE id=?", (imported,))
             with patch.object(Path, "unlink", side_effect=PermissionError("busy")):
                 blocked("已保留切片列表项")
             files[1].unlink()  # Missing sidecars must not prevent cleanup.
@@ -2172,6 +2950,81 @@ def assert_clip_deletion() -> None:
         finally:
             service.stop()
     print("Clip deletion checks passed")
+
+
+def assert_recording_layout() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        settings = app.Settings(base_dir=folder, auto_slice=False)
+        settings.ensure_dirs()
+        db = app.Database(Path(folder) / "layout.db")
+        service = app.RecorderService(settings, db, app.queue.Queue())
+        try:
+            root = settings.recordings_path
+            old = root / "old.mp4"
+            old.write_bytes(b"old media")
+            transcript = old.with_suffix(".transcript.json")
+            old_signature = app.asr_timeline_signature(old)
+            transcript.write_text(json.dumps({"segments": [{"text": "spoken"}],
+                "asr_metadata": {"audio_timeline_signature": old_signature}}), encoding="utf-8")
+            package = old.with_suffix(".publish.json")
+            package.write_text(json.dumps({"source": str(old), "srt": str(transcript)}), encoding="utf-8")
+            rid = db.create_recording("19", "old", "legacy", str(old), "2024-01-08")
+            db.finish_recording(rid, "complete", str(old), "2024-01-08", 60)
+            db.set_recording_publish_package_path(rid, str(package))
+            db.update_recording_analysis(rid, str(transcript), "旧回顾", [])
+            unrelated = root / "old.notes.txt"
+            unrelated.write_bytes(b"keep")
+            record = service.recording_media(rid)
+            src = Path(record["path"])
+            assert src == root / f"2024-01-08_19_{rid}" / "source.mp4" and src.read_bytes() == b"old media"
+            assert Path(record["transcript_path"]) == src.parent / "transcript.json" and app.can_reuse_transcript(record)
+            assert not old.exists() and not transcript.exists() and unrelated.read_bytes() == b"keep"
+            assert json.loads(Path(record["publish_package_path"]).read_text(encoding="utf-8"))["source"] == str(src)
+            assert service.recording_media(rid)["path"] == str(src)
+            scratch = src.parent / "asr.wav"
+            scratch.write_bytes(b"from a previous run")
+            for keep in (True, False):
+                settings.keep_asr_intermediates = keep
+                task, _ = db.create_task("analysis", f"recording:{rid}", {"reuse_transcript": True}, force=True)
+                with patch.object(app, "analyze_transcript", return_value=("offline", [])), patch.object(service, "_start_glossary_job"):
+                    service._analyze_recording(rid, task)
+                assert db.get_task(task)["status"] == "complete"
+                assert scratch.exists() == keep, "retain or reclaim owned ASR scratch according to settings"
+            foreign = src.parent / "future-output.txt"
+            foreign.write_text("keep", encoding="utf-8")
+            custom = src.parent / "project"
+            custom.mkdir()
+            (custom / "source.mp4").write_bytes(b"keep")
+            (src.parent / "source.part01.ts").write_bytes(b"retained part")
+            (src.parent / "source.part01.notes").write_bytes(b"keep")
+            (src.parent / "ffmpeg.log").write_bytes(b"log")
+            (src.parent / "local.asr.wav").write_bytes(b"local")
+            cid = db.create_clip(rid, "existing clip", 0, 10, str(src))
+            try:
+                service.delete_recording(rid)
+            except ValueError as exc:
+                assert "其他录播或切片" in str(exc)
+            else:
+                raise AssertionError("shared recording source deleted")
+            with db._connect() as conn:
+                conn.execute("UPDATE clips SET path=? WHERE id=?", (str(unrelated), cid))
+            service.delete_recording(rid)
+            assert {p.name for p in src.parent.iterdir()} == {"future-output.txt", "project", "source.part01.notes"}
+            assert foreign.read_text(encoding="utf-8") == "keep" and (custom / "source.mp4").read_bytes() == b"keep"
+            assert unrelated.is_file() and db.get_clip(cid)
+            # Old versions could register the user's original inside the library itself.
+            original = root / "user.mp4"
+            original.write_bytes(b"original")
+            task, _ = db.create_task("media_import", "old-in-place", {"source": str(original)})
+            db.update_task(task, "complete")
+            rid = db.create_recording("local", "old-import", "import", str(original), "2024-01-09", "local", task_id=task)
+            db.finish_recording(rid, "complete", str(original), "2024-01-09", 3)
+            owned = Path(service.recording_media(rid)["path"]).parent
+            assert owned != original.parent and original.read_bytes() == b"original"
+            service.delete_recording(rid)
+            assert not owned.exists() and original.read_bytes() == b"original"
+        finally:
+            service.stop()
 
 
 def assert_recording_deletion() -> None:
@@ -2196,6 +3049,8 @@ def assert_recording_deletion() -> None:
         db.set_clip_status(clip_id, "complete")
         upload_id = db.create_upload(clip_id, "保留投稿", "简介", "标签", 21)
         with db._connect() as conn:
+            conn.execute("PRAGMA user_version=0")
+            conn.execute("DROP INDEX recordings_deleted_id")
             conn.execute("ALTER TABLE recordings DROP COLUMN deleted")
         migrated = app.Database(db.path)
         assert migrated.get_recording(rid)["deleted"] == 0 and migrated.get_upload(upload_id)
@@ -2266,6 +3121,241 @@ def assert_recording_deletion() -> None:
     print("Recording deletion checks passed: files, retries, busy/shared guards, clip/upload retention and reimport")
 
 
+def assert_task_retention() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    with tempfile.TemporaryDirectory() as folder:
+        db = app.Database(Path(folder) / "tasks.db")
+        now = datetime.now(UTC)
+        ids = []
+        for key, minutes, offset, status in (("old", -5, 8, "complete"), ("recent", 5, -8, "error"), ("active", -5, 0, "running")):
+            tid, _ = db.create_task("generic", key)
+            ids.append(tid)
+            stamp = (now - timedelta(days=30) + timedelta(minutes=minutes)).astimezone(timezone(timedelta(hours=offset))).isoformat()
+            with db._connect() as conn:
+                conn.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (status, stamp, tid))
+        assert db.cleanup_tasks(30) == 1
+        assert [db.get_task(i)["archived"] for i in ids] == [1, 0, 0]
+        assert db.cleanup_tasks(30) == 0
+
+
+def assert_workflow_states() -> None:
+    from streamclip.states import TABLES
+    for states in TABLES:
+        assert all(status.successors <= set(states) for status in states)
+        assert all(app.STATUS_LABELS[status] == status.label for status in states)
+    with tempfile.TemporaryDirectory() as folder:
+        db = app.Database(Path(folder) / "library.db")
+        rid = db.create_recording("1", "state-test", "", "", app.now_text())
+        cid = db.create_clip(rid, "test", 0, 2, "source.mp4")
+        uid = db.create_upload(cid, "", "", "", 21)
+        tid, _ = db.create_task("generic", "state-test")
+        db.finish_recording(rid, "complete", "kept.mp4", app.now_text(), 2)
+        db.set_clip_status(cid, "complete")
+        db.update_upload(uid, "success", bvid="BV-test")
+        db.update_task(tid, "complete", progress=100)
+        for getter, key, operation in (
+            (db.get_recording, rid, lambda: db.set_recording_status(rid, "starting")),
+            (db.get_clip, cid, lambda: db.set_clip_status(cid, "pending")),
+            (db.get_upload, uid, lambda: db.update_upload(uid, "uploading")),
+            (db.get_task, tid, lambda: db.update_task(tid, "retry", progress=0)),
+            (db.get_task, tid, lambda: db.update_task(tid, "misspelled")),
+        ):
+            before = getter(key)
+            try:
+                operation()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"非法状态变化被接受：{before}")
+            assert getter(key) == before
+        # Earlier versions accepted free text. Preserve the row and allow an explicit retry.
+        with db._connect() as conn:
+            conn.execute("UPDATE tasks SET status='legacy-state' WHERE id=?", (tid,))
+        assert db.create_task("generic", "state-test", force=True) == (tid, True)
+        with app.ThreadPoolExecutor(max_workers=4) as workers:
+            assert sum(workers.map(db.claim_task, [tid] * 8)) == 1
+        db.update_task(tid, "complete")
+        assert db.get_task(tid)["status"] == "complete"
+
+
+def assert_sqlite_storage() -> None:
+    with tempfile.TemporaryDirectory(prefix="liveclip-wal-") as folder:
+        path = Path(folder) / "library.db"
+        db = app.Database(path)
+        db.add_room("legacy", "历史记录")
+        with db._connect() as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+            conn.execute("DROP TABLE private_reviews")
+            for table, index in (("clips", "clips_deleted_id"), ("recordings", "recordings_deleted_id"),
+                                 ("uploads", "uploads_clip_id"), ("tasks", "tasks_archived_status")):
+                assert index in {row[1] for row in conn.execute(f"PRAGMA index_list({table})")}
+                conn.execute(f"DROP INDEX {index}")
+            conn.execute("PRAGMA user_version=1")
+        def fail_migration(conn):
+            conn.execute("CREATE INDEX incomplete_migration ON rooms(name)")
+            raise RuntimeError("interrupted migration")
+        with patch.object(app.Database, "_migrate_library_indexes", staticmethod(fail_migration)):
+            try:
+                app.Database(path)
+            except RuntimeError as exc:
+                assert str(exc) == "interrupted migration"
+            else:
+                raise AssertionError("Migration failure was suppressed")
+        with db._connect() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='incomplete_migration'").fetchone() is None
+        persistent = app.Database(path, reuse_connections=True)
+        barrier = threading.Barrier(8)
+        def write_rows(worker):
+            with persistent._connect() as first:
+                assert first.execute("PRAGMA synchronous").fetchone()[0] == 1
+            barrier.wait(timeout=10)
+            for i in range(30):
+                persistent.add_room(f"{worker}/{i}", f"worker-{worker}")
+            with persistent._connect() as second:
+                assert first is second
+            return id(first)
+        try:
+            with app.ThreadPoolExecutor(max_workers=8) as pool:
+                assert len(set(pool.map(write_rows, range(8)))) == 8
+            with persistent._connect() as conn:
+                assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+                assert conn.execute("SELECT count(*) FROM private_reviews").fetchone()[0] == 0
+                assert conn.execute("SELECT count(*) FROM rooms").fetchone()[0] == 241
+                assert persistent.get_room("legacy")["name"] == "历史记录"
+        finally:
+            persistent.close()
+
+
+def assert_shared_settings_schema() -> None:
+    from dataclasses import fields
+    from quick_forms import SETTINGS_FIELDS, settings_values, validated_settings
+
+    specs = {f.name: f for f in fields(app.Settings)}
+    assert {spec.metadata["group"] for spec in specs.values()} == {"storage", "recording", "asr", "ai", "render", "publish"}
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "config.json"
+        def load(version, **values):
+            path.write_text(json.dumps(dict(settings_version=version, **values)), encoding="utf-8")
+            return app.Settings.load(path)
+        upgraded = load(8, subtitle_font_size=40)
+        assert upgraded.subtitle_font_size == 100 and upgraded.settings_version == 12
+        assert load(9, render_font_name="Microsoft YaHei").render_font_name == app.REFERENCE_FONT_PRESET
+        legacy = load(10, auto_slice=False, auto_submit=True, publish_visibility="public", default_tid=17)
+        assert not legacy.auto_submit and legacy.publish_visibility == "self" and not hasattr(legacy, "default_tid")
+        assert load(11).publish_visibility == "self"
+        assert not legacy.auto_discover_terms and not load(11, auto_discover_terms="false").auto_discover_terms
+        assert load(11, auto_discover_terms=True).auto_discover_terms
+        tuning = {"llm_piece_workers": 3, "anthropic_max_tokens": 8192, "llm_json_mode": "off"}
+        current = load(11, auto_slice=True, publish_visibility="public", **tuning)
+        assert current.auto_submit and current.publish_visibility == "self"
+        form = settings_values(current)
+        assert tuning.keys().isdisjoint(form)
+        assert {"llm_endpoint", "llm_api_key", "llm_model"} <= form.keys()
+        form["publish_visibility"] = "public"
+        validated_settings(current, form, ("", ""), [], "", []).save(path)
+        saved = app.Settings.load(path)
+        assert saved.settings_version == 12 and saved.publish_visibility == "public" and saved.auto_submit
+        assert all(getattr(saved, key) == value for key, value in tuning.items())
+        for item in (i for page in SETTINGS_FIELDS for i in page if i["kind"] == "int"):
+            key = item["key"]
+            low, high = specs[key].metadata["limits"]
+            loaded = load(11, **{key: high + 1})
+            assert getattr(loaded, key) == high and item["label"] == specs[key].metadata["label"]
+            form = settings_values(loaded)
+            form[key] = low - 1
+            try:
+                validated_settings(loaded, form, ("", ""), [], "", [])
+            except ValueError as exc:
+                assert str(low) in str(exc) and str(high) in str(exc)
+            else:
+                raise AssertionError("Qt 表单放过超出配置范围的值")
+
+
+def assert_large_recording_deletion() -> None:
+    with tempfile.TemporaryDirectory(prefix="liveclip-delete-scale-") as folder:
+        root = Path(folder)
+        db = app.Database(root / "library.db")
+        service = app.RecorderService(app.Settings(base_dir=folder), db, app.queue.Queue())
+        with db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO recordings(room_id,live_id,path,status,started_at) VALUES ('1',?,?,'complete','')",
+                [(str(i), str(root / f"stream-{i}.ts")) for i in range(1000)],
+            )
+        for i in range(1000):
+            (root / f"stream-{i}.ts").write_bytes(b"source")
+        (root / "stream-0.part01.ts").write_bytes(b"part")
+        held = []
+
+        @app.contextmanager
+        def timed_lock():
+            with original_lock:
+                started = app.time.perf_counter()
+                try:
+                    yield
+                finally:
+                    held.append(app.time.perf_counter() - started)
+
+        original_lock = service._active_lock
+        try:
+            with patch.object(service, "_active_lock", timed_lock()):
+                started = app.time.perf_counter()
+                service.delete_recording(1)
+                elapsed = app.time.perf_counter() - started
+            assert not (root / "stream-0.part01.ts").exists() and db.get_recording(1)["deleted"]
+            print(f"Deleting one of 1,000 recordings: {elapsed * 1000:.1f} ms, recorder lock {max(held) * 1000:.1f} ms")
+            assert elapsed < .2 and max(held) < .05, (elapsed, held)
+            # Introduce a new shared-file reference between the scan and the writer reservation.
+            shared = root / "stream-1.ts"
+            connect = db._connect
+            def concurrent_change(sql):
+                if sql == "BEGIN IMMEDIATE":
+                    with closing(app.sqlite3.connect(db.path)) as writer, writer:
+                        writer.execute("UPDATE recordings SET danmaku_path=? WHERE id=3", (str(shared),))
+            @app.contextmanager
+            def watched_connection():
+                with connect() as conn:
+                    conn.set_trace_callback(concurrent_change)
+                    try:
+                        yield conn
+                    finally:
+                        conn.set_trace_callback(None)
+            with patch.object(db, "_connect", watched_connection):
+                try:
+                    service.delete_recording(2)
+                except ValueError as exc:
+                    assert "仍被其他" in str(exc)
+                else:
+                    raise AssertionError("A concurrent reference was deleted")
+            assert shared.is_file() and not db.get_recording(2)["deleted"]
+            with db._connect() as conn:
+                conn.executemany("""INSERT INTO clips(recording_id,path,thumbnail_path,start_time,end_time,status,created_at)
+                                    VALUES(2,?,?,0,1,'complete','')""",
+                                 [(str(root / f"clip-{i}.mp4"), str(root / f"clip-{i}.jpg")) for i in range(1000)])
+            video = root / "clip-0.mp4"
+            video.write_bytes(b"owned")
+            neighbor = root / "clip-1.jpg"
+            neighbor.write_bytes(b"neighbor")
+            resolved = 0
+            real_resolve = Path.resolve
+
+            def counted(path, *args, **kwargs):
+                nonlocal resolved
+                resolved += 1
+                return real_resolve(path, *args, **kwargs)
+
+            with patch.object(Path, "resolve", counted):
+                service.delete_clip(1)
+            assert not video.exists() and neighbor.read_bytes() == b"neighbor"
+            assert resolved < 100, f"resolved unrelated clip sidecars {resolved} times"
+        finally:
+            service.executor.shutdown(wait=True)
+
+
 def assert_batch_cleanup() -> None:
     with tempfile.TemporaryDirectory(prefix="liveclip-batch-cleanup-") as folder:
         root = Path(folder)
@@ -2319,9 +3409,11 @@ def assert_batch_cleanup() -> None:
             assert result["deleted"] == [clips[0][0], clips[2][0]]
             assert result["failed"][0]["id"] == clips[1][0] and "正在生成" in result["failed"][0]["error"]
             assert records[0][1].exists() and clips[1][1].exists()
-            assert db.get_upload(upload_id) == upload_before
+            assert db.get_upload(upload_id) == dict(upload_before, clip_deleted=1)
 
             with db._connect() as conn:
+                conn.execute("PRAGMA user_version=0")
+                conn.execute("DROP INDEX tasks_archived_status")
                 conn.execute("ALTER TABLE tasks DROP COLUMN archived")
             db = app.Database(db.path)
             assert db.get_task(running)["archived"] == 0
@@ -2335,7 +3427,8 @@ def assert_batch_cleanup() -> None:
             raced, _ = db.create_task("generic", "raced")
             db.update_task(raced, "complete")
             selection.append(raced)
-            db.update_task(raced, "running")
+            db.update_task(raced, "queued")
+            assert db.claim_task(raced)
             later, _ = db.create_task("generic", "created-after-confirmation")
             db.update_task(later, "complete")
             assert db.clear_finished_tasks(selection + selection) == 4
@@ -2352,7 +3445,7 @@ def assert_batch_cleanup() -> None:
             db.update_task(states["error"], "waiting")
             assert db.get_task(states["error"])["archived"] == 0
             assert db.stats()["tasks"] == len(db.list_tasks(-1))
-            assert db.get_upload(upload_id) == upload_before and clips[1][1].exists()
+            assert db.get_upload(upload_id) == dict(upload_before, clip_deleted=1) and clips[1][1].exists()
             for invalid in (None, [later, 0], [later, True], [later, "1"]):
                 try:
                     db.clear_finished_tasks(invalid)
@@ -2411,6 +3504,81 @@ def assert_room_account_backoff() -> None:
                     service.check_now()
                     service.check_now()
                     blocked.assert_called_once()
+        finally:
+            service.executor.shutdown(wait=True)
+
+
+def assert_shared_upload_cooldown() -> None:
+    import app_updates
+    from email.utils import formatdate
+    from streamclip.bilibili.client import BilibiliBackoff, BilibiliClient, BilibiliCooldown
+    from streamclip.bilibili.uploader import BilibiliUploader
+
+    backoff = BilibiliBackoff()
+    cookie = "SESSDATA=offline; DedeUserID=42; bili_jct=offline"
+    assert app.USER_AGENT == "StreamClip/" + app_updates.VERSION
+    uploader = BilibiliUploader(lambda:cookie,backoff=backoff,account_id=7)
+    client = BilibiliClient(lambda:(8,cookie), backoff)
+    url = "https://member.bilibili.com/x/web/archives"
+    with patch("time.monotonic",return_value=100), patch("time.time",return_value=1700000000):
+        for retry in ("3600",formatdate(1700003600,usegmt=True)):
+            backoff._deadlines.clear()
+            response = urllib.error.HTTPError(url,429,"limited",{"Retry-After":retry},io.BytesIO())
+            with patch("urllib.request.urlopen",side_effect=response) as network:
+                for request in (lambda:uploader.find_receipt("BVoffline"), lambda:client.json_request(url)):
+                    try:
+                        request()
+                    except BilibiliCooldown as exc:
+                        assert exc.remaining == 3600
+                    else:
+                        raise AssertionError("投稿和读取接口必须共享账号冷却")
+                network.assert_called_once()
+            assert backoff.remaining("uid:99")==0
+        backoff._deadlines.clear()
+        with patch.object(uploader,"_request",return_value=(200,{},b'{"code":-352}')):
+            try:
+                uploader.find_receipt("BVoffline")
+            except BilibiliCooldown as exc:
+                assert exc.remaining==60
+            else:
+                raise AssertionError("投稿接口返回风控码后未进入冷却")
+        backoff._deadlines.clear()
+        with patch("urllib.request.urlopen",return_value=io.BytesIO(b'{"code":-352}')):
+            try:
+                client.json_request(url)
+            except BilibiliCooldown as exc:
+                assert exc.remaining > 0
+            else:
+                raise AssertionError("Bilibili risk response did not activate cooldown")
+        with patch("urllib.request.urlopen") as network:
+            try:
+                uploader.find_receipt("BVoffline")
+            except BilibiliCooldown as exc:
+                assert exc.remaining==60
+            else:
+                raise AssertionError("回执读取越过账号冷却")
+            network.assert_not_called()
+
+
+def assert_login_reports_account_cooldown() -> None:
+    with tempfile.TemporaryDirectory(prefix="liveclip-login-cooldown-") as folder:
+        cookie = "DedeUserID=42; SESSDATA=offline"
+        settings = app.Settings(base_dir=folder, bili_cookie=cookie)
+        service = app.RecorderService(settings, app.Database(Path(folder) / "app.db"), app.queue.Queue())
+        try:
+            with patch.object(app.time, "monotonic", return_value=100), \
+                    patch.object(app.BilibiliClient, "generate_qr_login", return_value={"qrcode_key": "test", "url": "offline"}), \
+                    patch.object(app.BilibiliClient, "poll_qr_login", return_value=cookie), \
+                    patch.object(app.urllib.request, "urlopen") as network:
+                service._bili_backoff.defer("uid:42", 60)
+                service.check_login()
+                manual = service.events.get(timeout=5)
+                service.qr_login_account(1)
+                states = [service.events.get(timeout=5) for _ in range(3)]
+                assert [e["state"] for e in states] == ["ready", "confirming", "error"]
+                for event in (manual, states[-1]):
+                    assert "风控冷却" in event["message"] and "60 秒" in event["message"], event["message"]
+                network.assert_not_called()
         finally:
             service.executor.shutdown(wait=True)
 
@@ -2519,7 +3687,22 @@ def assert_replay_import_workflow() -> None:
                 assert sidecar.read_bytes() == before
             xml_path.write_text("<i></i>", encoding="utf-8")
             assert app.convert_bilibili_danmaku(xml_path, sidecar, 60) == 0 and sidecar.read_text(encoding="utf-8") == ""
+            for encoding in ("utf-8", "utf-16"):
+                xml_path.write_text("<!DOCTYPE i><i/>", encoding=encoding)
+                try:
+                    app.convert_bilibili_danmaku(xml_path, sidecar, 60)
+                except ValueError as exc:
+                    assert "DTD" in str(exc)
+                else:
+                    raise AssertionError(f"DTD accepted in {encoding} danmaku XML")
             xml_path.write_text(xml, encoding="utf-8")
+            with patch.object(app, "MAX_DANMAKU_XML_BYTES", 16):
+                try:
+                    app.convert_bilibili_danmaku(xml_path, sidecar, 60)
+                except ValueError as exc:
+                    assert "大小" in str(exc)
+                else:
+                    raise AssertionError("oversized danmaku accepted")
             with patch.object(service.replay_downloader, "_executable", return_value="yt-dlp"), patch.object(app.subprocess, "Popen") as popen, patch.object(service.replay_downloader, "_find_output", return_value=media):
                 popen.return_value.stdout = io.StringIO("[download] 100%\n")
                 popen.return_value.poll.return_value = 0
@@ -2529,7 +3712,7 @@ def assert_replay_import_workflow() -> None:
                 assert "--ignore-config" in args and "--no-playlist" in args and "--write-subs" in args
                 assert args[args.index("--sub-langs") + 1] == "danmaku" and args[-1] == url + "?p=2"
                 assert args[args.index("--ffmpeg-location") + 1] == settings.ffmpeg_path
-            with patch.object(service, "_schedule_task"):
+            with patch.object(service, "_schedule_task") as schedule:
                 task_id = service.download_replay(url)
                 assert service.download_replay("BV1xx411c7mD") == task_id
                 payload = json.loads(db.get_task(task_id)["payload_json"])
@@ -2552,6 +3735,10 @@ def assert_replay_import_workflow() -> None:
                     service._analyze_recording(rid, analysis["id"])
                     assert db.get_task(analysis["id"])["status"] == "complete", db.get_task(analysis["id"])
                     assert summarize.call_args.args[4][0]["text"] == "弹幕 & 互动"
+                    clip_task, render_job = schedule.call_args.args
+                    assert db.get_task(clip_task)["kind"] == "clip"
+                    render.assert_not_called()
+                    render_job()
                     render.assert_called_once()
                     publish.assert_called_once_with(123, start=True, auto=True)
                 assert db.get_recording(rid)["summary"] == "新总结" and settings.auto_slice is False
@@ -2589,6 +3776,7 @@ def assert_replay_import_workflow() -> None:
 
 def assert_embedded_player_desktop(output_dir: Path | None = None) -> None:
     """Exercise the real Windows decoder, Tk controls and file lifecycle with local media."""
+    from legacy import desktop as gui
     import ctypes
     from ctypes import wintypes
     from PIL import ImageGrab
@@ -2600,12 +3788,12 @@ def assert_embedded_player_desktop(output_dir: Path | None = None) -> None:
         media_tools.ensure_tools()
         subprocess.run([media_tools.settings.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(media)], check=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         app.Settings(base_dir=str(location / "data"), auto_slice=False).save(location / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.attributes("-alpha", 1.0 if output_dir else 0.0)
         errors = []
         root.report_callback_exception = lambda _kind, value, _traceback: errors.append(str(value))
         with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch.object(app.os, "startfile", side_effect=AssertionError("external player must not open")):
-            desktop = app.DesktopApp(root)
+            desktop = gui.DesktopApp(root)
 
             def until(predicate, timeout=12):
                 deadline = time.monotonic() + timeout
@@ -2705,7 +3893,7 @@ def assert_embedded_player_desktop(output_dir: Path | None = None) -> None:
                 choose(broken)
                 until(lambda: desktop._clip_player is None)
                 assert "无法播放" in desktop.clip_video_status.get() and desktop.clip_play_button.instate(["disabled"])
-                with patch.object(app, "MediaFoundationPlayer", wraps=app.MediaFoundationPlayer) as reopen:
+                with patch.object(gui, "MediaFoundationPlayer", wraps=gui.MediaFoundationPlayer) as reopen:
                     desktop._play_clip()
                     reopen.assert_called_once()
                 until(lambda: desktop._clip_player is None)
@@ -2730,6 +3918,7 @@ def assert_embedded_player_desktop(output_dir: Path | None = None) -> None:
 
 
 def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
+    from legacy import desktop as gui
     def capture_window(window, filename):
         if output_dir:
             import ctypes
@@ -2748,18 +3937,19 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
     with tempfile.TemporaryDirectory(prefix="liveclip-hikami-ui-") as folder:
         location = Path(folder)
         app.Settings(base_dir=str(location / "data"), llm_model="offline-test", auto_slice=False).save(location / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.withdraw()
         errors = []
         root.report_callback_exception = lambda _kind, value, _traceback: errors.append(str(value))
-        with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch.object(app.messagebox, "showerror", side_effect=lambda title, message, **_: errors.append(message)):
-            desktop = app.DesktopApp(root)
+        with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch.object(gui.messagebox, "showerror", side_effect=lambda title, message, **_: errors.append(message)):
+            desktop = gui.DesktopApp(root)
             try:
                 store = desktop.db.glossary
                 store.save_channel("2138961136", "羽啾chu2u", "1727074031")
                 store.upsert("", "测试全局词", "测试标准词", "其他")
                 store.upsert("2138961136", "鱼啾", "羽啾chu2u", "人名")
                 candidate = store.upsert_candidate("2138961136", "1", {"term": "候选误写", "canonical": "待核实写法", "category": "梗", "confidence": 0.7, "occurrence_count": 3, "reason": "仅供界面测试的合成候选"})
+                store.upsert_candidate("2138961136", "2", {"term": "候选误写", "canonical": "待核实写法"})
                 media = location / "sample.wav"
                 media.write_bytes(b"synthetic source")
                 record_id = desktop.db.create_recording("", "ui", "界面测试录播", str(media), app.now_text(), source_type="local")
@@ -2771,7 +3961,7 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 root.deiconify()
                 recording_page = root.nametowidget(desktop.notebook.select())
                 toolbar = desktop.reanalyze_button.master
-                buttons = [widget for widget in toolbar.winfo_children() if isinstance(widget, app.ttk.Button)]
+                buttons = [widget for widget in toolbar.winfo_children() if isinstance(widget, gui.ttk.Button)]
                 assert [str(widget["text"]) for widget in buttons] == ["重新 AI 总结切片"]
                 assert desktop.reanalyze_button.instate(["disabled"])
                 assert not hasattr(desktop, "replay_url_entry")
@@ -2783,7 +3973,7 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                     root.update()
                     for frame in recording_page.winfo_children():
                         for control in frame.winfo_children():
-                            if isinstance(control, app.ttk.Button):
+                            if isinstance(control, gui.ttk.Button):
                                 assert control.winfo_ismapped() and control.winfo_x() + control.winfo_width() <= frame.winfo_width(), str(control["text"])
                     capture_window(root, f"recordings-{width}x{height}.png")
                 desktop._manage_glossary(record_id)
@@ -2797,13 +3987,13 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 for widget in widgets:
                     widgets.extend(widget.winfo_children())
                 def button(text):
-                    return next(widget for widget in widgets if isinstance(widget, app.ttk.Button) and str(widget["text"]) == text)
-                notebooks = [widget for widget in widgets if isinstance(widget, app.ttk.Notebook)]
+                    return next(widget for widget in widgets if isinstance(widget, gui.ttk.Button) and str(widget["text"]) == text)
+                notebooks = [widget for widget in widgets if isinstance(widget, gui.ttk.Notebook)]
                 notebook = notebooks[0]
                 assert [notebook.tab(tab, "text") for tab in notebook.tabs()] == ["术语表", "主播知识库", "候选审核"]
-                assert not any(term in str(widget["text"]) for widget in widgets if "text" in widget.keys() for term in ("上下文", "回听"))
+                assert not any(term in str(widget["text"]) for widget in widgets if "text" in widget for term in ("上下文", "回听"))
                 search = next(widget for widget in widgets if widget.winfo_name() == "glossary_search")
-                term_tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview) and "enabled" in widget["columns"])
+                term_tree = next(widget for widget in widgets if isinstance(widget, gui.ttk.Treeview) and "enabled" in widget["columns"])
                 search.insert(0, "鱼啾")
                 root.update()
                 for key, value in {"term": "克晴", "canonical": "刻晴", "category": "角色"}.items():
@@ -2825,12 +4015,12 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 for action in ("停用选中", "启用选中"):
                     desktop._glossary_term_vars["canonical"].set("未保存写法")
                     before = store.entries("2138961136")
-                    with patch.object(app.messagebox, "askyesno", return_value=False) as confirm:
+                    with patch.object(gui.messagebox, "askyesno", return_value=False) as confirm:
                         button(action).invoke()
                         confirm.assert_called_once()
                     assert store.entries("2138961136") == before
                     assert desktop._glossary_term_vars["canonical"].get() == "未保存写法"
-                    with patch.object(app.messagebox, "askyesno", return_value=True):
+                    with patch.object(gui.messagebox, "askyesno", return_value=True):
                         button(action).invoke()
                     root.update()
                     current = next(item for item in store.entries("2138961136") if item["id"] == saved_term["id"])
@@ -2842,14 +4032,14 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 desktop.recording_tree.selection_set(str(record_id))
                 task_id, _ = desktop.db.create_task("analysis", f"recording:{record_id}", {"recording_id": record_id})
                 desktop.db.update_task(task_id, status="complete", progress=100)
-                with patch.object(desktop.service, "_schedule_task") as schedule, patch.object(app.messagebox, "askyesno", return_value=False) as confirm:
+                with patch.object(desktop.service, "_schedule_task") as schedule, patch.object(gui.messagebox, "askyesno", return_value=False) as confirm:
                     desktop._reanalyze_recording()
                     confirm.assert_called_once()
                     assert confirm.call_args.kwargs["default"] == "no" and "界面测试录播" in confirm.call_args.args[1]
                     assert "ASR 费用" in confirm.call_args.args[1] and "已校验时间轴" in confirm.call_args.args[1]
                     assert desktop.db.get_task(task_id)["status"] == "complete"
                     schedule.assert_not_called()
-                with patch.object(desktop.service, "_schedule_task") as schedule, patch.object(app.messagebox, "askyesno", return_value=True):
+                with patch.object(desktop.service, "_schedule_task") as schedule, patch.object(gui.messagebox, "askyesno", return_value=True):
                     desktop._reanalyze_recording()
                     assert desktop.db.get_task(task_id)["status"] == "queued"
                     assert json.loads(desktop.db.get_task(task_id)["payload_json"])["run_pipeline"] is True
@@ -2864,7 +4054,7 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 button("保存知识库").invoke()
                 assert "测试备注" in store.note("2138961136")
                 notebook.select(2)
-                tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview) and "confidence" in widget["columns"])
+                tree = next(widget for widget in widgets if isinstance(widget, gui.ttk.Treeview) and "confidence" in widget["columns"])
                 tree.selection_set(str(candidate))
                 tree.event_generate("<<TreeviewSelect>>")
                 root.update()
@@ -2894,15 +4084,13 @@ def assert_hikami_glossary_desktop(output_dir: Path | None = None) -> None:
                 assert not errors, errors
                 assert desktop._glossary_close()
             finally:
-                with patch.object(app.messagebox, "askyesno", return_value=True):
+                with patch.object(gui.messagebox, "askyesno", return_value=True):
                     desktop._on_close()
     print("Hikami desktop checks passed: real forms, notes, AI review, approval and two window sizes")
 
 
-def assert_bilibili_account_setup() -> None:
+def assert_bilibili_account_setup(legacy_ui: bool = False) -> None:
     """Exercise QR HTTP/cookies, persistence and the real Tk account flow offline."""
-    from character_theme import SURFACE
-    assert "填写 Cookie" not in Path(app.__file__).read_text(encoding="utf-8")
     requests = []
     reply = {"codes": [0], "uid": "42", "name": "扫码测试账号", "ticket": False, "body": None, "login_url": "https://passport.bilibili.com/test-login?ticket=private-test-ticket"}
     poll_entered = threading.Event()
@@ -3007,21 +4195,25 @@ def assert_bilibili_account_setup() -> None:
             for url in ("http://passport.bilibili.com/", "https://bilibili.com@untrusted.example/", "https://passport.bilibili.com:8443/", "https://passport.bilibili.com/\r\nsecret"):
                 fails(lambda value=url: app.validate_bilibili_login_url(value), "不可信")
 
+            if not legacy_ui:
+                return
+            from legacy import desktop as gui
+            from legacy.character_theme import SURFACE
             with tempfile.TemporaryDirectory(prefix="liveclip-accounts-") as folder, patch.object(app, "runtime_root", return_value=Path(folder)):
                 config = Path(folder) / "data" / "config.json"
                 legacy = "SESSDATA=legacy-secret; bili_jct=legacy-csrf; DedeUserID=7"
                 app.Settings(base_dir=str(config.parent), bili_cookie=legacy).save(config)
-                root = app.Tk()
+                root = gui.Tk()
                 root.withdraw()
                 with patch.object(app.RecorderService, "start"):
-                    desktop = app.DesktopApp(root)
+                    desktop = gui.DesktopApp(root)
 
                 def assert_account_title_surface(container, context, expected_count):
-                    style = app.ttk.Style.get_instance()
+                    style = gui.ttk.Style.get_instance()
                     widgets = [container]
                     for widget in widgets:
                         widgets.extend(widget.winfo_children())
-                    titles = [widget for widget in widgets if isinstance(widget, app.ttk.Label) and str(widget["style"]) == "AccountTitle.TLabel"]
+                    titles = [widget for widget in widgets if isinstance(widget, gui.ttk.Label) and str(widget["style"]) == "AccountTitle.TLabel"]
                     assert len(titles) == expected_count, (context, "account titles missing")
                     for title in titles:
                         parent_style = str(title.master["style"]) or "TFrame"
@@ -3035,7 +4227,7 @@ def assert_bilibili_account_setup() -> None:
                     settings_widgets = [root.nametowidget(next(tab for tab in desktop.notebook.tabs() if desktop.notebook.tab(tab, "text") == "设置"))]
                     for widget in settings_widgets:
                         settings_widgets.extend(widget.winfo_children())
-                    assert not any(isinstance(widget, (app.ttk.Button, app.ttk.Label)) and "账号" in str(widget["text"]) for widget in settings_widgets), "settings duplicated account management"
+                    assert not any(isinstance(widget, (gui.ttk.Button, gui.ttk.Label)) and "账号" in str(widget["text"]) for widget in settings_widgets), "settings duplicated account management"
                     assert len(desktop.account_combos) == 2 and all(combo not in settings_widgets for _, combo in desktop.account_combos)
                     assert not {"default_tid", "default_tags", "default_desc", "publish_interval_seconds"} & desktop.setting_vars.keys()
                     assert desktop._settings_category_list.get_children() == ("basic", "media", "ai", "advanced")
@@ -3044,7 +4236,7 @@ def assert_bilibili_account_setup() -> None:
                     assert not desktop.settings.bili_cookie and not app.Settings.load(config).bili_cookie
                     assert desktop.service._cookie_for("publish") == legacy
                     assert desktop.settings.uploader_uid == "7"
-                    with patch.object(app.messagebox, "askyesno", return_value=True):
+                    with patch.object(gui.messagebox, "askyesno", return_value=True):
                         desktop._remove_account(original_id)
                     assert not desktop.db.list_cookie_accounts() and not desktop.settings.publish_account_id
                     assert not desktop.service._cookie_for("publish"), "removed account reused the legacy login"
@@ -3194,20 +4386,15 @@ def assert_bilibili_account_setup() -> None:
     print("Bilibili account check passed: QR states/tickets, domain validation, cancellation, encryption, migration, account selection and Tk flow")
 
 
-def assert_packaging_collects_ttkbootstrap_assets() -> None:
-    """Keep both the Qt frontend and legacy regression resources in the build."""
+def assert_qt_packaging() -> None:
+    """Keep the Qt runtime and its resources independent of the legacy toolkit."""
     project_root = Path(__file__).resolve().parent
     requirements = (project_root / "requirements.txt").read_text(encoding="utf-8")
     assert requirements.splitlines()[0] == "# coding: utf-8", "pip on Chinese Windows must not decode requirements as GBK"
     pins = dict(line.split("==") for line in requirements.splitlines() if line.strip() and not line.startswith("#"))
-    assert set(pins) == {"Pillow", "ttkbootstrap", "PySide6", "qrcode"}
+    assert set(pins) == {"Pillow", "PySide6", "qrcode", "sherpa-onnx", "av"}
     assert all(re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value) for value in pins.values())
-    build_script = (project_root / "build.ps1").read_text(encoding="utf-8")
     assert app.APP_NAME == "StreamClip"
-    assert f"$appName = '{app.APP_NAME}'" in build_script
-    assert "$outputName = $appName + '.exe'" in build_script
-    assert "--name $appName" in build_script
-    assert "$built = Join-Path $distRoot $outputName" in build_script
     # Renaming the executable must preserve the data directory and account key.
     with patch.object(app.sys, "frozen", True, create=True):
         with patch.object(app.sys, "executable", str(project_root / "直播切片投稿.exe")):
@@ -3219,80 +4406,190 @@ def assert_packaging_collects_ttkbootstrap_assets() -> None:
             assert app.decrypt_cookie(cookie) == "rename-offline-cookie"
     for source in project_root.glob("*.py"):
         ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
-    for resource in re.findall(r"--(?:add-data|icon)\s+\(+Join-Path\s+\$appRoot\s+'([^']+)'", build_script):
-        assert (project_root / resource).exists(), f"Missing build input: {resource}"
-    assert re.search(r"--collect-data\s+['\"]ttkbootstrap['\"]", build_script), (
-        "build.ps1 must collect ttkbootstrap package data, including bootstrap.ttf"
-    )
-    assert "Stop-Process" not in build_script and "File]::Replace" in build_script
-    assert "--icon" in build_script and "app-icon.ico" in build_script
-    assert "--self-test" in build_script and "-WindowStyle Hidden" in build_script
-    assert "--ui-self-test" in build_script and "PySide6.QtMultimedia" in build_script
-    assert "[string]$BuildRoot" in build_script and "[System.IO.Path]::GetFullPath($BuildRoot)" in build_script
-    assert "Join-Path $appRoot 'LICENSE'" in build_script
-    for qml in Path(__file__).resolve().parent.glob("*.qml"):
-        assert qml.name in build_script, f"QML resource not packaged: {qml.name}"
-    assert "assets\\ui" in build_script and ";assets/ui" in build_script
+    subprocess.run([sys.executable, "-B", "-c", "import sys; sys.modules['tkinter']=sys.modules['ttkbootstrap']=None; import app, quick_ui"], cwd=project_root, check=True)
+    shell = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "PowerShell/7/pwsh.exe"
+    if not shell.is_file():
+        shell = shutil.which("pwsh") or "pwsh"
+    with tempfile.TemporaryDirectory(prefix="streamclip-packaging-") as folder:
+        root = Path(folder)
+        project = root / "source project"
+        project.mkdir()
+        process_dir = root / "process cwd"
+        process_dir.mkdir()
+        shutil.copy2(project_root / "build.ps1", project)
+        shutil.copy2(project_root / "CHANGELOG.md", project)
+        (project / "tools").mkdir()
+        (project / "tools/prepare_song_recognizer.ps1").write_text("param([switch]$VerifyOnly)\nif (!$VerifyOnly) { throw 'Network disabled in fixture' }", encoding="utf-8")
+        (project / "streamclip").mkdir()
+        shutil.copy2(project_root / "streamclip/history.py", project / "streamclip")
+        installed = project / f"{app.APP_NAME}.exe"
+        model_dir = project / "tools/song-models"
+        song_smokes = ["--self-test", f'--song-self-test "{model_dir}"']
+        all_smokes = [*song_smokes, "--ui-self-test"]
+        for scenario, expected_smokes in (
+            ("builder-failed", []), ("archive-failed", []), ("updater-failed", []),
+            ("runtime-failed", []), ("dll-failed", []),
+            ("exe-failed", ["--self-test"]), ("exe-timeout", ["--self-test"]),
+            ("song-failed", song_smokes), ("song-timeout", song_smokes), ("ui-timeout", all_smokes),
+            ("ui-failed", all_smokes), ("running", all_smokes),
+            ("success", all_smokes),
+        ):
+            build = root / ("isolated build " + scenario)
+            build.mkdir()
+            installed.write_text("previous", encoding="ascii")
+            run = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-File", str(project_root / "tests/build_probe.ps1"),
+                                  str(project), str(build), scenario], cwd=process_dir, capture_output=True, timeout=25,
+                                 env=dict(os.environ, STREAMCLIP_TEST_PYTHON=sys.executable))
+            assert (run.returncode == 0) == (scenario == "success"), (scenario, run.stderr.decode(errors="replace"))
+            expected_error = {"builder-failed": "exit code 23", "archive-failed": "QML verification failed", "updater-failed": "update helper verification failed",
+                              "runtime-failed": "incorrect MOSS runtime", "dll-failed": "Packaged MOSS runtime differs",
+                              "exe-failed": "self-test failed: 17", "exe-timeout": "self-test timed out", "ui-timeout": "UI self-test timed out",
+                              "song-failed": "song self-test failed: 17", "song-timeout": "song self-test timed out",
+                              "ui-failed": "UI self-test failed: 17", "running": "still running"}
+            if scenario in expected_error:
+                assert expected_error[scenario] in run.stderr.decode(errors="replace")
+            smokes = build / "smokes.txt"
+            smoke_args = smokes.read_text(encoding="utf-8-sig").splitlines() if smokes.is_file() else []
+            assert smoke_args == expected_smokes, (scenario, smoke_args, expected_smokes)
+            assert (build / "timed-out").exists() == scenario.endswith("-timeout")
+            assert installed.read_bytes() == (b"candidate" if scenario == "success" else b"previous")
+        backup, = build.glob(f"{app.APP_NAME}.before-*.exe")
+        assert backup.read_bytes() == b"previous" and not (project / f"{app.APP_NAME}.update.exe").exists()
+        arguments = json.loads((build / "args.json").read_text(encoding="utf-8-sig"))
+        def values(option):
+            return [arguments[i + 1] for i, value in enumerate(arguments) if value == option]
+        assert values("--name") == [app.APP_NAME] and Path(values("--distpath")[0]) == build / "dist"
+        assert Path(values("--workpath")[0]) == build / "build" and Path(values("--specpath")[0]) == build
+        assert {"tkinter", "ttkbootstrap", "legacy"}.issubset(values("--exclude-module"))
+        assert values("--collect-binaries") == ["sherpa_onnx"]
+        assert values("--add-binary") == [str(project / "tools/ncmrecognize.exe") + ";tools",
+                                          str(project / "tools/moss-runtime/transcribe.dll") + ";tools/moss-runtime"]
+        assert values("--upx-exclude") == ["transcribe.dll"]
+        assert "PySide6.QtMultimedia" in values("--hidden-import")
+        assert [Path(path).relative_to(project).as_posix() for path in values("--icon")] == ["assets/ui/app-icon.ico"]
+        shipped = {}
+        for spec in values("--add-data"):
+            source, destination = spec.rsplit(";", 1)
+            if Path(source) == build / "local_history.json":
+                import app_updates
+                assert json.loads(Path(source).read_text(encoding="utf-8")) == app_updates.LOCAL_HISTORY
+                assert destination == "."
+                shipped["local_history.json"] = destination
+                continue
+            relative = Path(source).relative_to(project)
+            assert (project_root / relative).exists(), relative
+            shipped[relative.as_posix()] = destination
+        assert shipped["local_history.json"] == "."
+        assert shipped["licenses/ncmrecognize-LICENSES.txt"] == shipped["licenses/song-audio-models.md"] == "licenses"
+        assert shipped["licenses/moss-runtime.txt"] == "licenses"
+        assert shipped["licenses/pyav-LICENSE.txt"] == "licenses"
+        for name, digest in {
+            "sherpa-onnx-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+            "onnxruntime-LICENSE.txt": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+            "onnxruntime-ThirdPartyNotices.txt": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2",
+        }.items():
+            assert shipped[f"licenses/{name}"] == "licenses"
+            text = (project_root / "licenses" / name).read_text(encoding="utf-8")
+            assert hashlib.sha256(text.encode("utf-8")).hexdigest() == digest, name
+        assert shipped["THIRD_PARTY_NOTICES.md"] == shipped["install-update.ps1"] == "." and shipped["assets/ui"] == "assets/ui"
+        assert all(shipped[entry.name] == "." for entry in project_root.glob("*.qml"))
 
 
-def assert_ttkbootstrap_widget_names_are_compatible() -> None:
-    """Guard widget names shared by ttkbootstrap and tkinter.ttk."""
-    app_source = Path(app.__file__).read_text(encoding="utf-8")
-    assert "ttk.PanedWindow" not in app_source
-    assert "ttk.Panedwindow" in app_source
+def assert_legacy_workbench_controls() -> None:
+    """Exercise the legacy notebook, grouped settings, statistic cards and shutdown."""
+    from legacy import desktop as gui
+    import logging
+    with tempfile.TemporaryDirectory(prefix="streamclip-legacy-controls-") as folder, patch.object(app, "runtime_root", return_value=Path(folder)), patch.object(app.RecorderService, "start"):
+        root = gui.Tk()
+        root.attributes("-alpha", 0)
+        desktop = gui.DesktopApp(root)
+        def descendants(parent):
+            widgets = [parent]
+            for widget in widgets:
+                widgets.extend(widget.winfo_children())
+            return widgets
+        try:
+            root.update()
+            widgets = descendants(root)
+            tabs = desktop.notebook.tabs()
+            assert desktop.notebook.select() == tabs[0] and desktop.notebook.tab(tabs[0], "text") == "工作台"
+            panes = [w for w in widgets if isinstance(w, gui.ttk.Panedwindow)]
+            assert panes and all(len(w.panes()) >= 2 for w in panes)
+            desktop._refresh_dashboard()
+            assert "个房间录制中" in desktop.dashboard_status_var.get()
+            metric_names = ["rooms", "recordings", "clips", "uploads", "tasks"]
+            boxes = [next(w.master for w in widgets if "textvariable" in w and str(w["textvariable"]) == str(desktop.stat_vars[key])) for key in metric_names]
+            assert all(box.master == boxes[0].master for box in boxes)
+            for column, box in enumerate(boxes):
+                info, track = box.grid_info(), box.master.grid_columnconfigure(column)
+                assert (int(info["row"]), int(info["column"]), set(info["sticky"])) == (0, column, set("nsew"))
+                assert track["weight"] == 1 and track["uniform"] == "metrics"
+            desktop._select_notebook_tab("设置")
+            root.update()
+            categories = desktop._settings_category_list
+            assert isinstance(categories, gui.ttk.Treeview)
+            assert [categories.item(k, "text") for k in categories.get_children()] == ["基础与自动化", "字幕与封面", "语音与 AI", "高级设置"]
+            pages = [w for w in widgets if hasattr(w, "_settings_body")]
+            assert len(pages) == 4 and all(page.master == pages[0].master for page in pages)
+            visible = []
+            for key in categories.get_children():
+                categories.selection_set(key)
+                root.update()
+                page, = (p for p in pages if p.winfo_ismapped())
+                visible.append(page)
+            assert len(set(visible)) == 4
+            basic = descendants(visible[0])
+            for key in ("recordings_dir", "clips_dir"):
+                assert any(isinstance(w, gui.ttk.Entry) and str(w["textvariable"]) == str(desktop.setting_vars[key]) for w in basic)
+            auto, = (w for w in basic if isinstance(w, gui.ttk.Checkbutton) and str(w["variable"]) == str(desktop.auto_slice_var))
+            assert str(auto["text"]) == "录播结束后自动转写、总结、生成高光切片并投稿"
+            before = desktop.auto_slice_var.get()
+            auto.invoke()
+            assert desktop.auto_slice_var.get() != before
+            publish, = (w for w in basic if isinstance(w, gui.ttk.Combobox) and str(w["textvariable"]) == str(desktop.publish_visibility_var))
+            assert set(publish["values"]) == set(app.PUBLISH_VISIBILITIES.values())
+            texts = [str(w["text"]) for w in widgets if "text" in w]
+            assert not any(label in text for label in ("投稿前必须人工批准", "自动投稿（外部发布操作", "填写 Cookie") for text in texts)
+            reset, = (w for w in widgets if isinstance(w, gui.ttk.Button) and str(w["text"]) == "恢复默认")
+            desktop.setting_vars["recordings_dir"].set("edited")
+            with patch.object(gui.messagebox, "askyesno", return_value=True):
+                reset.invoke()
+            assert desktop.setting_vars["recordings_dir"].get() == app.Settings().recordings_dir
+            style = gui.ttk.Style.get_instance()
+            assert all(style.layout(name) for name in ("HeaderAccent.TFrame", "Header.TButton", "DashboardMuted.TLabel", "Surface.TLabelframe", "SettingsNav.Treeview", "TNotebook.Tab"))
+            handler = logging.FileHandler(Path(folder) / "close-test.log", encoding="utf8")
+            with patch.object(desktop.service, "stop", wraps=desktop.service.stop) as stop:
+                desktop._on_close()
+            stop.assert_called_once()
+            assert handler.stream is None
+        finally:
+            if not desktop._closing:
+                desktop._on_close()
 
 
-def assert_settings_are_grouped_into_compact_navigation() -> None:
-    """Keep the settings redesign discoverable and prevent the old wall of fields returning."""
-    app_source = Path(app.__file__).read_text(encoding="utf-8")
-    for label in ("基础与自动化", "字幕与封面", "语音与 AI", "高级设置"):
-        assert label in app_source
-    assert "category_list = ttk.Treeview" in app_source
-    assert "page_stack = ttk.Frame(content)" in app_source
-
-
-def assert_basic_automation_surface_matches_workflow() -> None:
-    """Prevent the basic page from regressing to multiple automation gates."""
-    app_source = Path(app.__file__).read_text(encoding="utf-8")
-    assert 'add_directory("basic", "recordings_dir"' in app_source
-    assert 'add_directory("basic", "clips_dir"' in app_source
-    assert 'add_check("basic", "录播结束后自动转写、总结、生成高光切片并投稿"' in app_source
-    assert "publish_visibility_var" in app_source
-    assert "投稿前必须人工批准" not in app_source
-    assert "自动投稿（外部发布操作" not in app_source
-
-
-def assert_workbench_is_the_first_screen() -> None:
-    """The landing tab should explain the end-to-end workflow before configuration."""
-    app_source = Path(app.__file__).read_text(encoding="utf-8")
-    assert "self._build_dashboard_tab()" in app_source
-    assert 'self.notebook.add(tab, text="工作台")' in app_source
-    assert "_refresh_dashboard" in app_source
-    assert "def _reset_settings" in app_source
-
-
-def assert_visual_system_has_consistent_surfaces(desktop: app.DesktopApp | None = None) -> None:
+def assert_visual_system_has_consistent_surfaces(desktop=None) -> None:
     """Keep the character palette on real page surfaces, even without the portrait."""
-    from character_theme import ASSET_DIR, DISABLED_BG, DISABLED_FG, HEADER, MUTED, RAIL, STRIPE, SURFACE, TABLE_HEADER, CharacterArt, PageHeading, flat_surface
+    from legacy import desktop as gui
+    from legacy.character_theme import ASSET_DIR, DISABLED_BG, DISABLED_FG, HEADER, MUTED, RAIL, STRIPE, SURFACE, TABLE_HEADER, CharacterArt, PageHeading, flat_surface
 
     def assert_readable(foreground, background, context):
         def luminance(color):
             rgb = [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
-            return sum(weight * (value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4) for value, weight in zip(rgb, (0.2126, 0.7152, 0.0722)))
+            return sum(weight * (value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4) for value, weight in zip(rgb, (0.2126, 0.7152, 0.0722), strict=False))
         low, high = sorted((luminance(foreground), luminance(background)))
         ratio = (high + 0.05) / (low + 0.05)
         assert ratio >= 4.5, (context, foreground, background, round(ratio, 2))
 
     if desktop is not None:
         root = desktop.root
-        style = app.ttk.Style.get_instance()
+        style = gui.ttk.Style.get_instance()
         assert style.theme.name == "liveclip-character"
-        assert root.cget("background") == app.UI_COLORS["bg"]
-        for name, background in (("App.TFrame", app.UI_COLORS["bg"]), ("Toolbar.TFrame", app.UI_COLORS["bg"]), ("Surface.TFrame", SURFACE), ("Header.TFrame", HEADER), ("Rail.TFrame", RAIL), ("Treeview", SURFACE), ("Treeview.Heading", TABLE_HEADER), ("AccountTitle.TLabel", SURFACE)):
+        assert root.cget("background") == gui.UI_COLORS["bg"]
+        for name, background in (("App.TFrame", gui.UI_COLORS["bg"]), ("Toolbar.TFrame", gui.UI_COLORS["bg"]), ("Surface.TFrame", SURFACE), ("Header.TFrame", HEADER), ("Rail.TFrame", RAIL), ("Treeview", SURFACE), ("Treeview.Heading", TABLE_HEADER), ("AccountTitle.TLabel", SURFACE)):
             assert style.lookup(name, "background") == background, (name, "background")
         for name in ("TLabel", "DashboardMuted.TLabel", "RailMuted.TLabel", "Empty.TLabel", "MintMuted.TLabel", "BlueMuted.TLabel"):
             assert_readable(style.lookup(name, "foreground"), style.lookup(name, "background"), name)
-        for navigation, selected_bg, selected_fg in ((desktop.navigation_tree, app.UI_COLORS["primary"], "#FFFFFF"), (desktop._settings_category_list, app.UI_COLORS["selectbg"], app.UI_COLORS["selectfg"])):
+        for navigation, selected_bg, selected_fg in ((desktop.navigation_tree, gui.UI_COLORS["primary"], "#FFFFFF"), (desktop._settings_category_list, gui.UI_COLORS["selectbg"], gui.UI_COLORS["selectfg"])):
             name = str(navigation["style"])
             assert all(style.lookup(name, option) == RAIL for option in ("background", "fieldbackground")), name
             assert style.lookup(name, "background", ("selected",)) == RAIL, name
@@ -3303,11 +4600,11 @@ def assert_visual_system_has_consistent_surfaces(desktop: app.DesktopApp | None 
             bounds = desktop.navigation_tree.bbox(page)
             assert bounds, (page, "navigation item is not visible")
             x, y, width, height = bounds
-            assert 0 <= x and x + width <= desktop.navigation_tree.winfo_width(), (page, "navigation width", bounds)
-            assert 0 <= y and y + height <= desktop.navigation_tree.winfo_height(), (page, "navigation height", bounds)
+            assert x >= 0 and x + width <= desktop.navigation_tree.winfo_width(), (page, "navigation width", bounds)
+            assert y >= 0 and y + height <= desktop.navigation_tree.winfo_height(), (page, "navigation height", bounds)
         tab = root.nametowidget(desktop.notebook.select())
         page = desktop.notebook.tab(tab, "text")
-        assert style.lookup(str(tab["style"]), "background") == app.UI_COLORS["bg"], (page, "page background")
+        assert style.lookup(str(tab["style"]), "background") == gui.UI_COLORS["bg"], (page, "page background")
         widgets = [tab]
         for widget in widgets:
             widgets.extend(widget.winfo_children())
@@ -3320,7 +4617,7 @@ def assert_visual_system_has_consistent_surfaces(desktop: app.DesktopApp | None 
             assert hero.intro.winfo_x() + hero.intro.winfo_width() <= hero.winfo_width() - 180, "welcome text covered the character"
             assert hero.intro.winfo_y() + hero.intro.winfo_height() <= hero.winfo_height(), "welcome text was clipped"
             assert hero._art.width() == hero.winfo_width() and hero._art.height() == hero.winfo_height()
-            actions = next(child for child in hero.intro.winfo_children() if isinstance(child, app.ttk.Frame))
+            actions = next(child for child in hero.intro.winfo_children() if isinstance(child, gui.ttk.Frame))
             for button in actions.winfo_children():
                 assert button.winfo_width() >= button.winfo_reqwidth(), ("welcome action text clipped", str(button["text"]))
             if not desktop.log_visible_var.get():
@@ -3328,16 +4625,16 @@ def assert_visual_system_has_consistent_surfaces(desktop: app.DesktopApp | None 
         if page != "工作台":
             assert headings[0].orbits.winfo_ismapped() and headings[0].orbits.find_all(), (page, "orbital heading is empty")
         for widget in widgets:
-            if isinstance(widget, app.ttk.Treeview) and hasattr(widget, "_empty_label"):
+            if isinstance(widget, gui.ttk.Treeview) and hasattr(widget, "_empty_label"):
                 name = str(widget["style"]) or "Treeview"
                 assert all(style.lookup(name, option) == SURFACE for option in ("background", "fieldbackground")), (page, name)
                 assert style.lookup(name + ".Heading", "background") == TABLE_HEADER, (page, "table heading")
                 assert str(widget.tag_configure("stripe", "background")) == STRIPE, (page, "table stripes")
                 for index, item in enumerate(widget.get_children()):
                     assert ("stripe" in widget.item(item, "tags")) == bool(index % 2), (page, "alternating rows")
-            elif isinstance(widget, app.Text):
-                assert widget.cget("background") == SURFACE and widget.cget("foreground") == app.UI_COLORS["fg"], (page, "native text surface")
-            elif page == "设置" and isinstance(widget, app.ttk.Checkbutton):
+            elif isinstance(widget, gui.Text):
+                assert widget.cget("background") == SURFACE and widget.cget("foreground") == gui.UI_COLORS["fg"], (page, "native text surface")
+            elif page == "设置" and isinstance(widget, gui.ttk.Checkbutton):
                 parent_style = str(widget.master["style"]) or "TFrame"
                 parent_background = style.lookup(parent_style, "background")
                 assert parent_background == SURFACE, (page, "toggle parent surface")
@@ -3346,30 +4643,25 @@ def assert_visual_system_has_consistent_surfaces(desktop: app.DesktopApp | None 
         assert style.lookup("TCombobox", "foreground", ("disabled",)) == DISABLED_FG
         return
 
-    app_source = Path(app.__file__).read_text(encoding="utf-8") + Path(app.__file__).with_name("character_theme.py").read_text(encoding="utf-8")
-    for style_name in ("HeaderAccent.TFrame", "Header.TButton", "DashboardMuted.TLabel", "Surface.TLabelframe", "SettingsNav.Treeview", "TNotebook.Tab"):
-        assert style_name in app_source
-    assert 'for index in range(5):' in app_source
-    assert 'for index, (key, label) in enumerate(labels):' in app_source
-    assert 'box.grid(row=0, column=index, sticky="nsew"' in app_source
-    surfaces = (app.UI_COLORS["bg"], SURFACE, HEADER, RAIL, TABLE_HEADER, STRIPE)
+    surfaces = (gui.UI_COLORS["bg"], SURFACE, HEADER, RAIL, TABLE_HEADER, STRIPE)
     assert len(set(surfaces)) == len(surfaces), "page, panel, navigation and table surfaces collapsed into one color"
     assert all(int(color[3:5], 16) > int(color[1:3], 16) for color in surfaces), "silver/mint/blue surfaces lost their cool tint"
-    for background in (SURFACE, app.UI_COLORS["bg"]):
+    for background in (SURFACE, gui.UI_COLORS["bg"]):
         for name in ("primary", "secondary", "success", "info", "warning", "danger", "fg"):
-            assert_readable(app.UI_COLORS[name], background, name)
-    for foreground, background, context in ((MUTED, RAIL, "navigation guidance"), (MUTED, STRIPE, "table guidance"), (app.UI_COLORS["fg"], TABLE_HEADER, "table heading"), (app.UI_COLORS["selectfg"], app.UI_COLORS["selectbg"], "selected row"), (app.UI_COLORS["inputfg"], app.UI_COLORS["inputbg"], "input text"), (DISABLED_FG, DISABLED_BG, "disabled guidance")):
+            assert_readable(gui.UI_COLORS[name], background, name)
+    for foreground, background, context in ((MUTED, RAIL, "navigation guidance"), (MUTED, STRIPE, "table guidance"), (gui.UI_COLORS["fg"], TABLE_HEADER, "table heading"), (gui.UI_COLORS["selectfg"], gui.UI_COLORS["selectbg"], "selected row"), (gui.UI_COLORS["inputfg"], gui.UI_COLORS["inputbg"], "input text"), (DISABLED_FG, DISABLED_BG, "disabled guidance")):
         assert_readable(foreground, background, context)
-    face = flat_surface(app.UI_COLORS["primary"], app.UI_COLORS["primary"])
+    face = flat_surface(gui.UI_COLORS["primary"], gui.UI_COLORS["primary"])
     center = face.getpixel((14, 14))
     assert all(face.getpixel((14, y)) == center for y in (8, 12, 18, 20)), "flat button acquired a gradient/bevel"
-    assert face.tobytes() != flat_surface(app.UI_COLORS["primary"], app.UI_COLORS["fg"], focus=True).tobytes()
+    assert face.tobytes() != flat_surface(gui.UI_COLORS["primary"], gui.UI_COLORS["fg"], focus=True).tobytes()
     assert not any((ASSET_DIR / name).exists() for name in ("wood.png", "leather.png")), "retired materials still ship"
 
 
 def assert_character_art_assets() -> None:
     """Verify provenance, derivatives, readable crops and uncropped portrait crowns."""
-    from character_theme import ASSET_DIR, RAIL, SURFACE, wallpaper_image
+    from legacy import desktop as gui
+    from legacy.character_theme import ASSET_DIR, RAIL, SURFACE, wallpaper_image
     from PIL import ImageStat
     manifest = json.loads((ASSET_DIR / "art-provenance.json").read_text(encoding="utf-8"))
     assert manifest["method"] == "generated-images-with-offline-derivatives" and manifest["new_ai_generation"]
@@ -3380,11 +4672,6 @@ def assert_character_art_assets() -> None:
     assert bundled == {*sources, "wallpaper-day-header.png", "wallpaper-night-header.png", "app-icon.png", "app-icon.ico"}
     assert {p.name for p in ASSET_DIR.iterdir() if p.suffix in {".png", ".ico"}} == bundled, "资源目录混入未登记或旧角色素材"
     assert not (ASSET_DIR / "character-provenance.json").exists()
-    runtime = "\n".join((Path(app.__file__).parent / name).read_text(encoding="utf-8") for name in ("app.py", "character_theme.py", "quick_theme.py", "tools/build_ui_art.py"))
-    runtime += "\n".join(path.read_text(encoding="utf-8") for path in Path(app.__file__).parent.glob("*.qml"))
-    for retired in ("character.png", "character-sticker.png", "wallpaper-studio.png", "wallpaper-sky.png",
-                    "wallpaper-orbits.png", "wallpaper-ice-", "羽啾的切片工作台", "羽啾 · 薄荷", "冰蓝 · 蝶影"):
-        assert retired not in runtime, ("旧皮肤仍有运行时引用", retired)
     for source in sources.values():
         assert source["model"] in {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"}
         assert source["task_id"].startswith("img_")
@@ -3406,7 +4693,7 @@ def assert_character_art_assets() -> None:
             assert tuple(round(channel) for channel in mean) == tuple(background), "横幅补白必须匹配人物图片的实际背景色"
             for box, message in (((0, 0, 980, 768), "人物或装饰侵入左侧阅读留白"),
                                  ((980, 0, 2048, 64), "人物发顶或配饰缺少完整显示的顶部留白")):
-                for limits, value in zip(image.convert("RGB").crop(box).getextrema(), background):
+                for limits, value in zip(image.convert("RGB").crop(box).getextrema(), background, strict=False):
                     assert all(abs(edge - value) <= 8 for edge in limits), message
             assert any(high - low > 100 for low, high in image.crop((1200, 0, 2048, 768)).getextrema()), "右侧人物图像缺失"
     for entry in manifest["assets"]:
@@ -3448,7 +4735,7 @@ def assert_character_art_assets() -> None:
             assert hero.crop((0, 0, intro_right, 220)).getextrema() == expected, "reading scrim missed native controls"
             assert hero.crop((width - 200, 0, width, 220)).getextrema() != expected, "hero scene missing at desktop width"
     with app.Image.open(ASSET_DIR / "wallpaper-day-header.png") as image:
-        for background in (SURFACE, RAIL, app.UI_COLORS["bg"]):
+        for background in (SURFACE, RAIL, gui.UI_COLORS["bg"]):
             result = wallpaper_image(image, (960, 58), background)
             assert result.getpixel((0, 0)) == tuple(bytes.fromhex(background[1:])), "header lost readable host color"
     print(f"Generated art checks passed: {len(sources)} reference-free originals, {len(manifest['assets'])} assets, ICO/PNG parity, readable scaling and no retired character resources")
@@ -3456,17 +4743,18 @@ def assert_character_art_assets() -> None:
 
 def assert_desktop_polish(output_dir: Path | None = None) -> None:
     """Check real Tk layout, scrolling, empty/data transitions and preserved selection."""
-    from character_theme import DISABLED_FG, SURFACE
+    from legacy import desktop as gui
+    from legacy.character_theme import DISABLED_FG, SURFACE
     with tempfile.TemporaryDirectory(prefix="liveclip-polish-") as folder:
         location = Path(folder)
         app.Settings(base_dir=str(location / "data"), auto_slice=False).save(location / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.attributes("-alpha", 1.0 if output_dir else 0.0)
         errors = []
         root.report_callback_exception = lambda _kind, value, _traceback: errors.append(str(value))
         root.tk.createcommand("bgerror", lambda message: errors.append(str(message) + "\n" + str(root.tk.call("set", "::errorInfo"))))
-        with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch("character_theme.motion_enabled", return_value=False):
-            desktop = app.DesktopApp(root)
+        with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch("legacy.character_theme.motion_enabled", return_value=False):
+            desktop = gui.DesktopApp(root)
             try:
                 root.update()
                 assert not errors, errors
@@ -3475,7 +4763,7 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                 assert root._ui_art["app-icon.png"].width == 256 and desktop._character_avatar.width() == 42
                 assert root._window_icon.width() == 256 and root._empty_art.width() == 64
                 assert desktop.character_art.winfo_ismapped() and desktop.character_art.find_all()
-                style = app.ttk.Style.get_instance()
+                style = gui.ttk.Style.get_instance()
                 for name in ("primary.TButton", "secondary.Outline.TButton", "Header.TButton", "TEntry", "TCombobox", "AccountMenu.TMenubutton"):
                     assert str(style.layout(name)[0][0]).startswith("CharacterUI."), f"character theme missing: {name}"
                 for name in ("primary.TButton", "secondary.Outline.TButton"):
@@ -3489,7 +4777,7 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                 assert desktop.dashboard_clip_tree._empty_label.winfo_ismapped()
                 assert desktop.dashboard_task_tree._empty_label.winfo_ismapped()
                 # Exercise the decorative image through real size and empty/data transitions.
-                probe = app.ttk.Frame(root)
+                probe = gui.ttk.Frame(root)
                 probe.place(x=200, y=100, width=420, height=260)
                 empty_tree, _ = desktop._tree_with_scroll(probe, [("title", "标题", 280)], empty_text="暂无记录\n请先添加一段录播。")
                 for panel_height, illustrated in ((260, True), (136, False), (260, True)):
@@ -3540,7 +4828,7 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                     root.geometry(f"{width}x{height}+0+0")
                     desktop.status_var.set("界面测试：一个很长的处理进度消息，不能挤走操作按钮。" * 20)
                     if (width, height) == (1020, 680):
-                        log_toggle = next(widget for widget in desktop.status_label.master.winfo_children() if isinstance(widget, app.ttk.Checkbutton))
+                        log_toggle = next(widget for widget in desktop.status_label.master.winfo_children() if isinstance(widget, gui.ttk.Checkbutton))
                         assert not desktop.log_visible_var.get()
                         original_page = desktop.notebook.tab(desktop.notebook.select(), "text")
                         log_toggle.invoke()
@@ -3569,11 +4857,11 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                         widgets = [root]
                         for widget in widgets:
                             widgets.extend(widget.winfo_children())
-                            if widget.winfo_ismapped() and isinstance(widget, app.ttk.Button):
+                            if widget.winfo_ismapped() and isinstance(widget, gui.ttk.Button):
                                 parent = widget.master
                                 # Canvas forms scroll vertically; buttons must still fit their immediate row.
-                                assert 0 <= widget.winfo_x() and widget.winfo_x() + widget.winfo_width() <= parent.winfo_width() + 1, (width, page, str(widget["text"]), widget.winfo_x(), widget.winfo_width(), parent.winfo_width())
-                                assert 0 <= widget.winfo_y() and widget.winfo_y() + widget.winfo_height() <= parent.winfo_height() + 1, (width, page, str(widget["text"]), "vertical clipping")
+                                assert widget.winfo_x() >= 0 and widget.winfo_x() + widget.winfo_width() <= parent.winfo_width() + 1, (width, page, str(widget["text"]), widget.winfo_x(), widget.winfo_width(), parent.winfo_width())
+                                assert widget.winfo_y() >= 0 and widget.winfo_y() + widget.winfo_height() <= parent.winfo_height() + 1, (width, page, str(widget["text"]), "vertical clipping")
                         assert desktop.status_label.winfo_rooty() + desktop.status_label.winfo_height() <= root.winfo_rooty() + root.winfo_height()
                         if page == "录播与总结":
                             assert desktop.highlight_tree.winfo_height() >= 100, "highlight rows clipped below summary"
@@ -3621,8 +4909,8 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                             assert desktop.db.get_upload(upload_id)["title"] == "界面测试：保存后的投稿标题"
                         if page == "设置":
                             for key in ("recordings_dir", "clips_dir"):
-                                entry = next(widget for widget in widgets if isinstance(widget, app.ttk.Entry) and str(widget["textvariable"]) == str(desktop.setting_vars[key]))
-                                choose = next(widget for widget in entry.master.winfo_children() if isinstance(widget, app.ttk.Button))
+                                entry = next(widget for widget in widgets if isinstance(widget, gui.ttk.Entry) and str(widget["textvariable"]) == str(desktop.setting_vars[key]))
+                                choose = next(widget for widget in entry.master.winfo_children() if isinstance(widget, gui.ttk.Button))
                                 assert choose.winfo_ismapped() and choose.winfo_rootx() + choose.winfo_width() <= root.winfo_rootx() + root.winfo_width(), "directory picker clipped"
                         if output_dir:
                             import ctypes
@@ -3641,32 +4929,32 @@ def assert_desktop_polish(output_dir: Path | None = None) -> None:
                 desktop._select_notebook_tab("任务")
                 root.update()
                 assert desktop.task_tree._empty_label.winfo_ismapped(), "empty state did not return"
-                state_window = app.Toplevel(root)
+                state_window = gui.Toplevel(root)
                 state_window.title("控件组合状态检查")
                 state_window.attributes("-alpha", 1.0 if output_dir else 0.0)
-                panel = app.ttk.Frame(state_window, padding=20, style="Surface.TFrame")
+                panel = gui.ttk.Frame(state_window, padding=20, style="Surface.TFrame")
                 panel.pack(fill="both", expand=True)
                 variables = []
                 for column, (selected, disabled) in enumerate(((False, False), (True, False), (False, True), (True, True))):
                     label = ("已选中" if selected else "未选中") + (" · 禁用" if disabled else " · 可操作")
-                    app.ttk.Label(panel, text=label).grid(row=0, column=column, padx=16, pady=(0, 16))
+                    gui.ttk.Label(panel, text=label).grid(row=0, column=column, padx=16, pady=(0, 16))
                     for row, bootstyle in ((1, f"default @{SURFACE}"), (2, f"primary-round-toggle @{SURFACE}")):
-                        variable = app.BooleanVar(value=selected)
+                        variable = gui.BooleanVar(value=selected)
                         variables.append(variable)
-                        check = app.ttk.Checkbutton(panel, text="选择" if row == 1 else "自动处理", variable=variable, bootstyle=bootstyle)
+                        check = gui.ttk.Checkbutton(panel, text="选择" if row == 1 else "自动处理", variable=variable, bootstyle=bootstyle)
                         check.grid(row=row, column=column, sticky="w", padx=16, pady=8)
                         if disabled:
                             check.state(["disabled"])
                         assert check.instate(["selected"]) == selected
                         for state in (("!selected",), ("selected",), ("!selected", "disabled"), ("selected", "disabled")):
                             assert root.winfo_rgb(style.lookup(str(check["style"]), "background", state)) == root.winfo_rgb(SURFACE), (bootstyle, "state preview surface", state)
-                    combo = app.ttk.Combobox(panel, width=17, state="disabled" if disabled else "readonly")
+                    combo = gui.ttk.Combobox(panel, width=17, state="disabled" if disabled else "readonly")
                     combo.set("请先扫码登录" if disabled else "示例账号")
                     combo.grid(row=3, column=column, padx=16, pady=12)
                     if disabled:
                         assert style.lookup(combo["style"], "foreground", ("disabled",)) == DISABLED_FG
-                    app.ttk.Label(panel, text=("普通按钮", "键盘焦点", "按下状态", "禁用按钮")[column]).grid(row=4, column=column, pady=(10, 8))
-                    button = app.ttk.Button(panel, text="主操作", bootstyle="primary")
+                    gui.ttk.Label(panel, text=("普通按钮", "键盘焦点", "按下状态", "禁用按钮")[column]).grid(row=4, column=column, pady=(10, 8))
+                    button = gui.ttk.Button(panel, text="主操作", bootstyle="primary")
                     button.grid(row=5, column=column, padx=16, pady=(0, 8))
                     if column:
                         button.state([("focus", "pressed", "disabled")[column - 1]])
@@ -3686,21 +4974,18 @@ def assert_readme_uses_current_settings_labels() -> None:
     readme = Path(__file__).resolve().with_name("README.md").read_text(encoding="utf-8")
     assert readme.startswith(f"# {app.APP_NAME}\n")
     assert f"`{app.APP_NAME}.exe`" in readme and "`直播切片投稿.exe`" not in readme
-    assert "设置」的「语音与 AI」分组" in readme
-    assert "术语管理入口位于「高级设置」顶部" in readme
+    assert "(docs/development.md" in readme
+    instructions = (Path(__file__).resolve().parent / "docs/development.md").read_text(encoding="utf-8")
+    qml = (Path(__file__).resolve().parent / "WorkspacePages.qml").read_text(encoding="utf-8")
+    for label in ("语音与 AI", "高级设置", "管理知识库"):
+        assert label in instructions and label in qml
     assert "通知与高级" not in readme
     assert "云端 ASR（DashScope）" not in readme
 
 
-def assert_close_releases_logging_handlers() -> None:
-    """Keep normal shutdown safe for Windows file cleanup and embedding."""
-    app_source = Path(app.__file__).read_text(encoding="utf-8")
-    assert "self.service.stop()" in app_source
-    assert "logging.shutdown()" in app_source
-
-
 def assert_advanced_settings() -> None:
     """Keep glossary/search settings usable and ignore retired service configuration."""
+    from legacy import desktop as gui
     with tempfile.TemporaryDirectory(prefix="liveclip-advanced-settings-") as folder:
         config = Path(folder) / "data" / "config.json"
         app.Settings(base_dir=str(config.parent), llm_endpoint="https://model.example/v1", llm_api_key="model-check-key", llm_model="model-check", publish_visibility="public").save(config)
@@ -3715,10 +5000,11 @@ def assert_advanced_settings() -> None:
             api_enabled=True, api_host="0.0.0.0", api_port="invalid-old-port", api_token="local-api-check-token",
         )
         config.write_text(json.dumps(legacy), encoding="utf-8")
-        root = app.Tk()
+        retired = legacy.keys() - expected_settings.keys()
+        root = gui.Tk()
         root.withdraw()
         with patch.object(app, "runtime_root", return_value=Path(folder)), patch.object(app.RecorderService, "start"):
-            desktop = app.DesktopApp(root)
+            desktop = gui.DesktopApp(root)
             try:
                 navigation = desktop._settings_category_list
                 assert [navigation.item(item, "text") for item in navigation.get_children()] == ["基础与自动化", "字幕与封面", "语音与 AI", "高级设置"]
@@ -3729,26 +5015,29 @@ def assert_advanced_settings() -> None:
                 widgets = [settings_tab]
                 for widget in widgets:
                     widgets.extend(widget.winfo_children())
-                labels = {str(widget["text"]) for widget in widgets if "text" in widget.keys()}
+                labels = {str(widget["text"]) for widget in widgets if "text" in widget.configure()}
                 assert not any(word in label for word in ("通知", "Webhook", "Bark", "ServerChan", "归档", "WebDAV", "rclone", "本地 API", "REST API", "API 监听", "API 端口", "API Token") for label in labels)
                 assert not any(key.startswith(("notify_", "archive_", "api_")) for key in desktop.setting_vars)
                 assert app.asdict(desktop.settings) == expected_settings
-                assert not any(key.startswith(("notify_", "archive_", "api_")) for key in json.loads(config.read_text(encoding="utf-8")))
+                assert retired.isdisjoint(json.loads(config.read_text(encoding="utf-8")))
                 assert not {"archiver", "api_server"} & vars(desktop.service).keys()
                 assert not hasattr(app, "RemoteArchiver") and not hasattr(app, "LocalApiServer")
                 assert "contextual_review_enabled" not in json.loads(config.read_text(encoding="utf-8"))
-                glossary_button = next(widget for widget in widgets if isinstance(widget, app.ttk.Button) and str(widget["text"]) == "管理术语与候选")
+                glossary_button = next(widget for widget in widgets if isinstance(widget, gui.ttk.Button) and str(widget["text"]) == "管理术语与候选")
                 body = glossary_button.master
-                assert {"术语管理", "联网查词"} <= {str(widget["text"]) for widget in body.winfo_children() if "text" in widget.keys()}
+                assert {"术语管理", "联网查词"} <= {str(widget["text"]) for widget in body.winfo_children() if "text" in widget.configure()}
                 clip_path = Path(folder) / "published.mp4"
                 clip_bytes = b"offline upload retention check"
                 clip_path.write_bytes(clip_bytes)
                 recording_id = desktop.db.create_recording("", "offline-retention-check", "本地保留检查", str(Path(folder) / "recording.mp4"), app.now_text())
                 clip_id = desktop.db.create_clip(recording_id, "本地保留检查", 0, 60, str(clip_path), review_status="ready")
                 desktop.db.set_clip_status(clip_id, "complete")
-                upload_id = desktop.db.create_upload(clip_id, "本地保留检查", "", "直播切片", 21)
-                task_id, _ = desktop.db.create_task("upload", f"upload:{upload_id}")
-                desktop.db.set_upload_task(upload_id, task_id)
+                app.Image.new("RGB", (1280, 720), "#445566").save(clip_path.with_suffix(".jpg"))
+                account_id = desktop.db.upsert_cookie_account("本地保留检查", "DedeUserID=44; SESSDATA=offline", "publish")
+                upload_id = desktop.db.create_upload(clip_id, "本地保留检查", "", "直播切片", 21, account_id)
+                with patch.object(desktop.service, "_schedule_upload"):
+                    desktop.service.confirm_upload(upload_id, desktop.service.upload_preview(upload_id)["confirmation"])
+                task_id = desktop.db.get_upload(upload_id)["task_id"]
                 with patch.object(app.BilibiliUploader, "upload", return_value="BV1testRetain") as upload, patch.object(app.BilibiliUploader, "find_receipt", return_value={"bvid": "BV1testRetain", "state": 0, "is_only_self": 0}), patch.object(app.urllib.request, "urlopen", side_effect=AssertionError("upload attempted remote archival")), patch.object(app.subprocess, "run", side_effect=AssertionError("upload launched an archive command")):
                     desktop.service._upload_worker(upload_id, task_id)
                     upload.assert_called_once()
@@ -3782,7 +5071,7 @@ def assert_advanced_settings() -> None:
                     desktop.setting_vars[key].set(value)
                 desktop.mcp_enabled_var.set(True)
                 errors = []
-                with patch.object(app.messagebox, "showerror", side_effect=lambda title, message, **kwargs: errors.append(message)):
+                with patch.object(gui.messagebox, "showerror", side_effect=lambda title, message, **kwargs: errors.append(message)):
                     desktop._save_settings()
                     loaded = app.Settings.load(config)
                     assert not errors and all(str(getattr(loaded, key)) == value for key, value in edited.items())
@@ -3798,12 +5087,12 @@ def assert_advanced_settings() -> None:
                             desktop.service.emit(kind, "本地事件检查", recording_id=42)
                             event = events.get_nowait()
                             assert event["kind"] == kind and event["message"] == "本地事件检查" and event["data"] == {"recording_id": 42}
-                    with patch.object(app.messagebox, "askyesno", return_value=True):
+                    with patch.object(gui.messagebox, "askyesno", return_value=True):
                         desktop._reset_settings()
                     desktop._save_settings()
                     reset, defaults = app.Settings.load(config), app.Settings()
                     assert not errors and all(getattr(reset, key) == value for key, value in vars(defaults).items() if key.startswith(("mcp_", "brave_", "tavily_")))
-                    assert not any(key.startswith(("notify_", "archive_", "api_")) for key in json.loads(config.read_text(encoding="utf-8")))
+                    assert retired.isdisjoint(json.loads(config.read_text(encoding="utf-8")))
                     assert desktop.db.glossary.entries("") == terms, "reset deleted glossary entries"
             finally:
                 desktop._on_close()
@@ -3842,14 +5131,17 @@ def assert_llm_transient_recovery() -> None:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    settings = app.Settings(llm_endpoint=f"http://127.0.0.1:{server.server_port}/v1", llm_api_key=key, llm_model="local-retry-test")
+    settings = app.Settings(llm_endpoint=f"http://127.0.0.1:{server.server_port}/v1", llm_api_key=key, llm_model="local-retry-test", llm_piece_workers=1)
     client = app.LLMClient(settings, messages.append)
 
     def json_reply(error, status=200, headers=None):
         return status, "application/json", json.dumps({"error": error}).encode(), headers or {}
 
     try:
-        with patch.object(app.time, "sleep") as sleep:
+        clock = Mock(return_value=1000)
+        def advance(seconds):
+            clock.return_value += seconds
+        with patch.object(app.time, "monotonic", clock), patch.object(app.time, "sleep", side_effect=advance) as sleep:
             for first in (
                 busy,
                 json_reply({"type": "overloaded_error", "message": "busy"}),
@@ -4077,7 +5369,7 @@ def assert_asr_model_setup() -> None:
         worker.join(timeout=5)
 
 
-def assert_ai_model_setup() -> None:
+def assert_ai_model_setup(legacy_ui: bool = False) -> None:
     """Exercise discovery, real HTTP chat and the hidden Tk settings page offline."""
     api_key = "self-check-key"
     models = [{"id": "z-model"}, {"id": "a-model"}, {"id": "a-model"}, {"id": ""}, {"id": 7}, None]
@@ -4163,12 +5455,15 @@ def assert_ai_model_setup() -> None:
                 fails(client.list_models, expected)
         reply.update(status=200, body={"data": models})
 
+        if not legacy_ui:
+            return
+        from legacy import desktop as gui
         with tempfile.TemporaryDirectory(prefix="liveclip-ai-settings-") as folder:
-            root = app.Tk()
+            root = gui.Tk()
             root.withdraw()
             app.Settings(base_dir=str(Path(folder) / "data"), llm_provider="anthropic", dashscope_language_hints="zh", dashscope_model="fun-asr-mtl", vad_enabled=True, recap_template="existing template", publish_interval_seconds=45).save(Path(folder) / "data" / "config.json")
             with patch.object(app, "runtime_root", return_value=Path(folder)), patch.object(app.RecorderService, "start"):
-                desktop = app.DesktopApp(root)
+                desktop = gui.DesktopApp(root)
             errors = []
 
             def finish():
@@ -4180,11 +5475,11 @@ def assert_ai_model_setup() -> None:
             try:
                 # The actual page contains exactly three text entries and one readonly model selector.
                 ai_body = desktop.llm_models_status_label.master
-                entries = [widget for widget in ai_body.winfo_children() if isinstance(widget, app.ttk.Entry)]
+                entries = [widget for widget in ai_body.winfo_children() if isinstance(widget, gui.ttk.Entry)]
                 assert {str(widget["textvariable"]) for widget in entries} == {
                     str(desktop.setting_vars[key]) for key in ("dashscope_api_key", "llm_endpoint", "llm_api_key")
                 }
-                assert not any(isinstance(widget, app.ttk.Checkbutton) for widget in ai_body.winfo_children())
+                assert not any(isinstance(widget, gui.ttk.Checkbutton) for widget in ai_body.winfo_children())
                 assert str(desktop.llm_model_combo["state"]) == "disabled"
                 desktop._select_notebook_tab("设置")
                 desktop._settings_category_list.selection_set("ai")
@@ -4198,7 +5493,7 @@ def assert_ai_model_setup() -> None:
                     assert ai_body.winfo_reqheight() <= ai_body.master.winfo_height(), ("AI settings need scrolling", width, ai_body.winfo_reqheight(), ai_body.master.winfo_height())
                     assert all(widget.winfo_x() + widget.winfo_width() <= ai_body.winfo_width() for widget in ai_body.winfo_children()), "AI fields extend beyond the window"
                 desktop.setting_vars["dashscope_api_key"].set("asr-self-check-key")
-                with patch.object(app.messagebox, "showerror", side_effect=lambda title, message, **kwargs: errors.append(message)):
+                with patch.object(gui.messagebox, "showerror", side_effect=lambda title, message, **kwargs: errors.append(message)):
                     desktop._save_settings()  # ASR-only setup remains valid.
                     assert not errors and desktop.settings_path.is_file()
                     assert desktop.settings.publish_interval_seconds == 45, "saving unrelated settings reset the existing upload interval"
@@ -4266,7 +5561,7 @@ def assert_ai_model_setup() -> None:
                     release.clear()
                     desktop._fetch_llm_models()
                     assert entered.wait(3)
-                    with patch.object(app.messagebox, "askyesno", return_value=True):
+                    with patch.object(gui.messagebox, "askyesno", return_value=True):
                         desktop._reset_settings()
                     release.set()
                     finish()
@@ -4364,7 +5659,7 @@ def assert_reference_rendering_with_ffmpeg(output_dir: Path) -> None:
             assert len(set(sentence_masks)) == 3, "sentences did not change with speech"
             assert white(frame(clip, 1.2)).getbbox() is None, "next sentence appeared during the pause"
     for bounds in normalized_bounds:
-        assert all(abs(a - b) <= 3 for a, b in zip(bounds, normalized_bounds[1])), normalized_bounds
+        assert all(abs(a - b) <= 3 for a, b in zip(bounds, normalized_bounds[1], strict=False)), normalized_bounds
 
     portrait_subtitle = output_dir / "portrait.srt"
     portrait_subtitle.write_text(app.build_srt_from_segments([
@@ -4436,7 +5731,7 @@ def assert_reference_rendering_with_ffmpeg(output_dir: Path) -> None:
             assert blank.size == (1920, 1080) and white(blank).getbbox() is None
             assert max(high for _, high in blank.crop((620, 0, 1920, 1080)).getextrema()) <= 5
     for bounds in portrait_bounds:
-        assert all(abs(a - b) <= 2 for a, b in zip(bounds, portrait_bounds[1])), portrait_bounds
+        assert all(abs(a - b) <= 2 for a, b in zip(bounds, portrait_bounds[1], strict=False)), portrait_bounds
 
     source = output_dir / "source-720.mp4"
     # Measured from three public covers, not from the implementation.
@@ -4450,8 +5745,8 @@ def assert_reference_rendering_with_ffmpeg(output_dir: Path) -> None:
         native.save(output_dir / f"cover-native-{name}.png")
         native_header = white(native, 235).getbbox()
         native_hook = yellow(native).getbbox()
-        assert native_header and all(abs(a - b) <= 1 for a, b in zip(native_header, expected_header)), (name, native_header)
-        assert native_hook and all(abs(a - b) <= 1 for a, b in zip(native_hook, expected_hook)), (name, native_hook)
+        assert native_header and all(abs(a - b) <= 1 for a, b in zip(native_header, expected_header, strict=False)), (name, native_header)
+        assert native_hook and all(abs(a - b) <= 1 for a, b in zip(native_hook, expected_hook, strict=False)), (name, native_hook)
     assert renderer._configured_font_file(cover_header=True).name == "Dengb.ttf"
     assert renderer._configured_font_file().name == "msyhbd.ttc"
     cover = output_dir / "中文 '封面,[%];.png"
@@ -4483,14 +5778,15 @@ def assert_reference_rendering_with_ffmpeg(output_dir: Path) -> None:
 
 def assert_native_motion(output_dir: Path | None = None) -> None:
     """Exercise actual Tk timers, interruption, reduced motion and window cleanup."""
-    import character_theme as theme
+    from legacy import desktop as gui
+    from legacy import character_theme as theme
     from tkinter import TclError
     from PIL import ImageTk
 
     with tempfile.TemporaryDirectory(prefix="liveclip-motion-") as folder:
         location = Path(folder)
         app.Settings(base_dir=str(location / "data"), auto_slice=False).save(location / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.attributes("-alpha", 1.0 if output_dir else 0.0)
         errors = []
         root.report_callback_exception = lambda _kind, value, _traceback: errors.append(str(value))
@@ -4503,7 +5799,7 @@ def assert_native_motion(output_dir: Path | None = None) -> None:
                 time.sleep(0.004)
 
         with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"):
-            desktop = app.DesktopApp(root)
+            desktop = gui.DesktopApp(root)
             try:
                 root.geometry("1200x740+0+0")
                 root.title("圆角与动效演示（测试数据）")
@@ -4585,29 +5881,28 @@ def assert_native_motion(output_dir: Path | None = None) -> None:
                 assert not errors, errors
             finally:
                 desktop.service.executor.shutdown(wait=True)
-                try:
+                with suppress(TclError):
                     root.destroy()
-                except TclError:
-                    pass
     print("Native motion checks passed: real timers, easing, interruption, reduced motion, log reversal, rapid navigation, final pixels and close cleanup")
 
 
 def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
     """Bound UI work, preserve event order and exercise native resize/drag contracts."""
+    from legacy import desktop as gui
     import statistics
     from types import SimpleNamespace
     from unittest.mock import Mock
-    import character_theme as theme
+    from legacy import character_theme as theme
 
     with tempfile.TemporaryDirectory(prefix="liveclip-ui-response-") as folder:
         location = Path(folder)
         app.Settings(base_dir=str(location / "data"), auto_slice=False).save(location / "data/config.json")
-        root = app.Tk()
+        root = gui.Tk()
         root.attributes("-alpha", 1.0 if output_dir else 0.0)
         errors = []
         root.report_callback_exception = lambda _kind, value, _traceback: errors.append(str(value))
         with patch.object(app, "runtime_root", return_value=location), patch.object(app.RecorderService, "start"), patch.object(theme, "motion_enabled", return_value=False):
-            desktop = app.DesktopApp(root)
+            desktop = gui.DesktopApp(root)
             try:
                 root.geometry("1200x740+0+0")
                 root.update()
@@ -4644,7 +5939,7 @@ def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
                             user.SendMessageW(guard._hwnd, 0x0231, 0, 0)
                             assert guard.active and tcl.Tcl_GetServiceMode() == 1, "native resizing disabled Tcl event servicing"
                             ran = []
-                            root.after_idle(lambda: ran.append("serviced"))
+                            root.after_idle(lambda *, ran=ran: ran.append("serviced"))
                             desk = desktop.notebook.master.master
                             for delta in (40, 120, 60, 0):
                                 root.geometry(f"{before[0] + delta}x{before[1] + delta // 2}")
@@ -4728,9 +6023,9 @@ def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
                 widgets = [root]
                 for widget in widgets:
                     widgets.extend(widget.winfo_children())
-                header = next(widget for widget in widgets if isinstance(widget, app.ttk.Frame) and str(widget["style"]) == "Header.TFrame")
+                header = next(widget for widget in widgets if isinstance(widget, gui.ttk.Frame) and str(widget["style"]) == "Header.TFrame")
                 assert header.bind("<ButtonPress-1>")
-                assert all(not widget.bind("<ButtonPress-1>") for widget in header.winfo_children() if isinstance(widget, app.ttk.Button)), "drag handler stole action-button clicks"
+                assert all(not widget.bind("<ButtonPress-1>") for widget in header.winfo_children() if isinstance(widget, gui.ttk.Button)), "drag handler stole action-button clicks"
                 root.update()
                 resize_times = []
                 for n in range(6):
@@ -4751,7 +6046,7 @@ def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
                     comparison = {"full_redraw_ms": [], "incremental_ms": []}
                     try:
                         for mode in ("full_redraw_ms", "incremental_ms", "incremental_ms", "full_redraw_ms"):
-                            for handle, flags in zip(handles, original_flags):
+                            for handle, flags in zip(handles, original_flags, strict=False):
                                 guard._user.SetClassLongPtrW(handle, -26, flags | 0x0003 if mode == "full_redraw_ms" else flags)
                             for width, height in ((1200, 740), (1240, 760), (1210, 745), (1250, 765)):
                                 started = time.perf_counter()
@@ -4762,7 +6057,7 @@ def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
                                 assert (root.winfo_width(), root.winfo_height()) == (width, height)
                                 assert (desktop.notebook.master.master.winfo_width(), desktop.notebook.master.master.winfo_height()) == (width, height), "fast resize left the body at its previous size"
                     finally:
-                        for handle, flags in zip(handles, original_flags):
+                        for handle, flags in zip(handles, original_flags, strict=False):
                             guard._user.SetClassLongPtrW(handle, -26, flags)
                     before = statistics.median(comparison["full_redraw_ms"])
                     after = statistics.median(comparison["incremental_ms"])
@@ -4785,59 +6080,251 @@ def assert_ui_responsiveness(output_dir: Path | None = None) -> None:
     print("UI response checks passed: live native resize/layout/wallpaper, background queue continuity, bounded batches, log order, native drag coordinates, action buttons and no move-only resampling")
 
 
+from release_check import check_rules
+from tests.backend import run_self_test as check_backend
+from workflow_test import run as check_workflow_repairs
+
+def assert_vcircle_signals() -> None:
+    """Audience reactions, public-clip background and clip tags reach the editor and the package."""
+    from streamclip.bilibili.danmaku import normalize_danmaku_events
+    from streamclip.llm.editorial import danmaku_reaction_baseline, danmaku_reaction_summary, danmaku_reaction_timeline
+    from streamclip.llm.prompts import streamer_notes_prompt
+    quiet = [{"offset": t * 15.0 + 1, "text": f"普通弹幕{t}", "uid": str(t), "kind": "danmu"} for t in range(40)]
+    burst = [{"offset": 300 + i * 0.5, "text": "问号啾", "uid": f"q{i}", "kind": "danmu"} for i in range(30)]
+    burst += [{"offset": 305 + i, "text": "？\u00ad" if i % 2 else "???", "uid": f"m{i}", "kind": "danmu"} for i in range(10)]
+    burst.append({"offset": 310, "text": "主播刚才那句再说一遍", "uid": "sc", "kind": "super_chat"})
+    burst.append({"offset": 311, "text": "主播刚才那句再说一遍", "uid": "sc2", "kind": "super_chat"})
+    events = normalize_danmaku_events(quiet + burst, 600)
+    baseline = danmaku_reaction_baseline(events, 600)
+    assert baseline == 2, baseline
+    timeline = danmaku_reaction_timeline(events, 0, 600, baseline)
+    assert "[00:05:00] 44条" in timeline and "问号啾×30" in timeline and "？×10" in timeline, timeline
+    assert "主播刚才那句再说一遍" in timeline and "[00:00:00]" not in timeline, "quiet windows must not be listed as bursts"
+    assert timeline.count("主播刚才那句再说一遍") == 1, "a repeated Super Chat is one message"
+    assert danmaku_reaction_timeline(normalize_danmaku_events(quiet, 600), 0, 600, baseline) == ""
+    summary = danmaku_reaction_summary(events, 297, 338, baseline)
+    assert summary["top"][0] == "问号啾×30" and summary["super_chats"] and summary["ratio"] > 10
+    notes = streamer_notes_prompt("1727074031")
+    assert "宇宙猫" in notes and "外星萝莉" in notes and "吃红" in notes
+    assert "宇宙猫" not in streamer_notes_prompt("999") and "吃红" in streamer_notes_prompt("999")
+
+    from streamclip.llm.editorial import _knowledge_excerpt, publish_tags
+    table = "\n".join(f"| 词{i} | 正词{i} | 人名 |" for i in range(600))
+    excerpt = _knowledge_excerpt(table, 6000)
+    assert len(excerpt) <= 6000 and excerpt.splitlines()[-1].count("|") == 4 and _knowledge_excerpt("短", 6000) == "短"
+    assert publish_tags(["咖啡"], "1727071052", app.EDITORIAL_PROFILES["vcircle"], "小松绿")[:2] == ["小松绿Viridis", "咖啡"]
+    documentary = app.EDITORIAL_PROFILES["documentary"]
+    assert publish_tags(None, "999", documentary, "某人") == app._normalize_tag_list(documentary["tags"], "某人"), "rooms without notes keep the profile tags"
+    segments = [
+        {"start": 300.0, "end": 310.0, "text": "我今天要讲一个特别离谱的事情。", "audio_type": "speech"},
+        {"start": 311.0, "end": 325.0, "text": "结果我把盐当成糖放进咖啡里了。", "audio_type": "speech"},
+    ]
+    title = "【羽啾】把盐当糖放进咖啡，弹幕问号刷满屏"
+    candidate = {"start": 300, "end": 325, "title": title, "title_candidates": [title], "cover_text": "盐当成糖了",
+                 "confidence": 0.9, "reason": "放错调料", "title_evidence": [{"start": 300, "end": 310, "text": segments[0]["text"]}, {"start": 311, "end": 325, "text": segments[1]["text"]}]}
+    valid = app.validate_editorial_highlights([candidate], segments, 600, "羽啾")
+    assert len(valid) == 1
+    settings = app.Settings(llm_model="offline-editor-test", max_highlights=24)
+    response = {"selected": [{**candidate, "id": 1, "watch_reason": "离谱口误", "fun_score": 8, "tags": ["咖啡", "搞笑", "#盐当糖", 3]}], "rejected": [], "reason": "保留"}
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps(response, ensure_ascii=False)) as review:
+        chosen = app.curate_highlights(valid, 600, settings, lambda _: None, segments, "羽啾", danmaku=events, knowledge="粉丝叫宇宙猫\n" + table)
+    prompt = review.call_args.args[0]
+    assert "问号啾×30" in prompt and "粉丝叫宇宙猫" in prompt, "the final editor must see room reactions and background"
+    assert all(line.count("|") == 4 for line in prompt.splitlines() if line.startswith("| 词")), "a long glossary is cut between rows"
+    assert chosen[0]["content_tags"] == ["咖啡", "盐当糖"], chosen[0].get("content_tags")
+    copy = {"copies": [{"id": 1, "title_candidates": [title], "cover_text": "盐当成糖了"}]}
+    with patch.object(app.LLMClient, "chat", return_value=json.dumps(copy, ensure_ascii=False)) as polish:
+        polished = app.polish_highlight_copy(chosen, segments, 600, settings, lambda _: None, "羽啾", knowledge="粉丝叫宇宙猫")
+    assert "粉丝叫宇宙猫" in polish.call_args.args[0] and polished[0]["content_tags"] == ["咖啡", "盐当糖"]
+    room = {"room_id": "1727074031", "name": "羽啾", "editorial_profile": ""}
+    recording = {"duration": 600, "room_id": "1727074031", "title": "杂谈", "source_type": "live"}
+    package = app.build_publish_package(recording, polished, segments, events, settings, room)["candidates"][0]
+    assert package["tags"][:3] == ["羽啾chu2u", "咖啡", "盐当糖"] and len(package["tags"]) <= 10, package["tags"]
+    assert package["editorial_review"]["fun_score"] == 8
+    assert "直播间：https://live.bilibili.com/1727074031" in package["description"]
+    assert "主播主页：https://space.bilibili.com/2138961136" in package["description"]
+    local = app.build_publish_description({"room_id": "1727074031", "source_type": "local"}, 0, 10, "羽啾")
+    assert "live.bilibili.com" not in local, "imported media is not a live room"
+    fields = app.BilibiliUploader.submission_fields("t", "d", ",".join(f"标签{i}" for i in range(15)), 21, "self")
+    assert len(fields["tag"].split(",")) == 10, "Bilibili accepts at most ten tags"
+
+
+def assert_vcircle_covers() -> None:
+    """V-circle covers: up to four stacked lines on the side away from the streamer; reference profiles keep two."""
+    from streamclip.common import COVER_MAX_LINES
+    from streamclip.llm.prompts import copy_prompt, cover_line_limit, editorial_prompt
+    assert COVER_MAX_LINES == 4 and cover_line_limit("vcircle") == 4 and cover_line_limit("shikamochi") == 2
+    vcircle, shikamochi = editorial_prompt("vcircle"), editorial_prompt("shikamochi")
+    assert "通常写3行" in vcircle and "{cover_rule}" not in vcircle and "cover_text独立写成一行或两行" not in vcircle
+    assert "cover_text独立写成一行或两行" in shikamochi and "{cover_rule}" not in shikamochi, "the reference profile keeps its two-line rule"
+    assert "封面通常3行" in copy_prompt("vcircle") and "需要补场景才分两行" in copy_prompt("shikamochi")
+    assert "{copy_cover_rule}" not in copy_prompt("documentary")
+    assert app.split_cover_text("弹幕：这是本音吗\n主播：当然是\n下一秒就破音了", COVER_MAX_LINES) == ["弹幕：这是本音吗", "主播：当然是", "下一秒就破音了"]
+    segments = [
+        {"start": 300.0, "end": 310.0, "text": "我今天要讲一个特别离谱的事情。", "audio_type": "speech"},
+        {"start": 311.0, "end": 325.0, "text": "结果我把盐当成糖放进咖啡里了。", "audio_type": "speech"},
+    ]
+    title = "【羽啾】把盐当糖放进咖啡，弹幕问号刷满屏"
+    base = {"start": 300, "end": 325, "title": title, "title_candidates": [title], "confidence": 0.9, "reason": "放错调料",
+            "title_evidence": [{"start": 300, "end": 310, "text": segments[0]["text"]}, {"start": 311, "end": 325, "text": segments[1]["text"]}]}
+
+    def check(cover: str, lines: int) -> list[str]:
+        reasons: list[str] = []
+        valid = app.validate_editorial_highlights([{**base, "cover_text": cover}], segments, 600, "羽啾", rejections=reasons, cover_max_lines=lines)
+        return [item["cover_text"] for item in valid] or reasons
+
+    three = "说要讲件离谱事\n结果盐当成糖\n还放进了咖啡"
+    assert check(three, 4) == [three], "a three-line V-circle cover survives validation and normalization"
+    assert check(three + "\n弹幕全是问号", 4) == [three + "\n弹幕全是问号"]
+    assert "1～2 行" in check(three, 2)[0], "the reference profile still allows two lines"
+    assert "1～4 行" in check(three + "\n弹幕全是问号\n第五行", 4)[0]
+    assert "12 个中文字宽" in check("说要讲件特别离谱的事情结果\n盐当成糖\n放进咖啡", 4)[0], "stacked lines stay short"
+    assert "重复" in check("盐当成糖\n放进咖啡\n盐当成糖", 4)[0]
+    assert app.normalize_highlights([{**base, "cover_text": three}], 600)[0]["cover_text"] == three
+
+    fonts = [Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts/msyhbd.ttc", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+             Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"), Path("/System/Library/Fonts/PingFang.ttc")]
+
+    def usable(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError:
+            return False
+
+    font = next((path for path in fonts if usable(path)), None)
+    from PIL import Image, ImageChops
+    renderer = app.FFmpeg(app.Settings())
+    painted: list[str] = []
+
+    def route(text: str, layout: str) -> str:
+        painted.clear()
+        renderer.thumbnail(Path("in.mp4"), Path(tempfile.gettempdir()) / "route-cover.jpg", 0, text, layout=layout)
+        return painted[-1]
+
+    with patch.object(renderer, "_painted_cover", lambda _s, _d, _t, paint: paint(Image.new("RGB", (1920, 1080)))), \
+            patch.object(renderer, "_stack_cover_image", lambda *_args: painted.append("stack")), \
+            patch.object(renderer, "_reference_cover_image", lambda *_args: painted.append("reference")), \
+            patch.object(renderer, "_configured_font_file", lambda **_kw: Path("font.ttf")):
+        assert route("一行\n两行", "stack") == "stack"
+        assert route("一行\n两行", "reference") == "reference", "two lines keep the measured reference grid"
+        assert route("一行\n两行\n三行", "reference") == "stack", "three written lines always stack"
+    if font is None:
+        print("V-circle cover pixel check skipped: no CJK bold font on this machine")
+        return
+
+    def masks(image: Image.Image) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]:
+        red, green, blue = image.convert("RGB").split()
+        white = ImageChops.multiply(ImageChops.multiply(red.point(lambda v: 255 if v > 235 else 0), green.point(lambda v: 255 if v > 235 else 0)), blue.point(lambda v: 255 if v > 235 else 0))
+        yellow = ImageChops.multiply(ImageChops.multiply(red.point(lambda v: 255 if v > 220 else 0), green.point(lambda v: 255 if v > 190 else 0)), blue.point(lambda v: 255 if v < 120 else 0))
+        return white.getbbox(), yellow.getbbox()
+
+    background = Image.new("RGB", (1920, 1080), "#3A4450")
+    left = renderer._stack_cover_image(background, ["弹幕：这是本音吗", "主播：当然是", "下一秒就破音了"], "left", font)
+    white, yellow = masks(left)
+    assert white and yellow and 60 <= white[0] <= 110 and white[2] <= 1250 and white[3] < yellow[1], (white, yellow)
+    assert yellow[3] < 490 and white[2] < 960, "three lines must leave room for the face at centre"
+    right = renderer._stack_cover_image(background, ["说好今天早睡", "结果又开了一把", "我真的最后一把"], "right", font)
+    white, yellow = masks(right)
+    assert white and yellow and 1800 <= max(white[2], yellow[2]) <= 1850 and min(white[0], yellow[0]) > 650, (white, yellow)
+    uneven = renderer._stack_cover_image(background, ["好" * 12, "什么情况", "好家伙"], "right", font)
+    white, yellow = masks(uneven)
+    assert white and yellow and white[0] >= 960 and yellow[0] > 1400 and yellow[2] >= 1800, (white, yellow)
+    four = renderer._stack_cover_image(background, ["首播夹子音：", "你好，让你久等了", "我去你大爷的", "这是谁的声音"], "left", font)
+    white, yellow = masks(four)
+    assert white and yellow and white[3] < yellow[1] and yellow[3] < 490, ("the last two of four lines carry the accent", white, yellow)
+    long = renderer._stack_cover_image(background, ["这一句特别特别特别特别长的封面", "第二行"], "right", font)
+    white, yellow = masks(long)
+    assert white and white[0] >= 60 and yellow[2] <= 1860, ("long lines stay on the canvas", white, yellow)
+    single = renderer._stack_cover_image(background, ["我不知道！"], "left", font)
+    white, yellow = masks(single)
+    assert white is None and yellow and yellow[1] < 120, "a single line is the punchline"
+
+
+UNIT_CHECKS = (
+    assert_publish_slot_scheduling,
+    assert_json_reply_parsing,
+    assert_atomic_writes,
+    assert_task_id_formatting,
+    check_rules,
+    assert_editorial_highlights,
+    assert_vcircle_signals,
+    assert_vcircle_covers,
+    assert_parallel_analysis_checkpoints,
+    assert_model_usage_and_formats,
+    assert_llm_transient_recovery,
+    assert_media_resource_limits,
+    assert_media_profiles,
+    assert_asr_timeline_guards,
+    assert_concurrent_transcript_metadata,
+    assert_transcript_timeline_guards,
+    assert_clip_seek_guards,
+    assert_hikami_glossary_workflow,
+    assert_hikami_search_transport,
+    assert_streamer_knowledge,
+    assert_glossary_room_choices,
+    assert_recording_deletion,
+    assert_sqlite_storage,
+    assert_workflow_states,
+    assert_task_retention,
+    assert_shared_settings_schema,
+    assert_clip_deletion,
+    assert_batch_cleanup,
+    assert_replay_discovery,
+)
+
+SERVICE_CHECKS = (
+    assert_recording_layout,
+    check_workflow_repairs,
+    assert_long_asr_chunks,
+    assert_multipart_resume,
+    assert_media_failure_guards,
+    assert_recording_stop_guards,
+    assert_recording_controls,
+    assert_fast_recording_exit,
+    assert_recording_startup_retries,
+    assert_recording_survives_account_cooldown,
+    assert_hikami_recording_flow,
+    assert_large_recording_deletion,
+    assert_room_account_backoff,
+    assert_shared_upload_cooldown,
+    assert_login_reports_account_cooldown,
+    assert_replay_import_workflow,
+    check_backend,
+)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--legacy-ui", action="store_true", help="额外运行旧版 Tk 界面的回归检查")
+    parser.add_argument("--unit", action="store_true", help="只运行离线业务与服务检查，不打开桌面窗口")
     parser.add_argument("--render-check", type=Path, metavar="OUTPUT_DIR", help="额外执行真实 FFmpeg 字幕/封面像素检查")
     parser.add_argument("--media-check", type=Path, metavar="OUTPUT_DIR", help="额外执行真实 FFmpeg 重连、混合编码和失败保护检查")
     options = parser.parse_args()
-    from workflow_test import run as check_workflow_repairs
-    assert_task_id_formatting()
-    check_workflow_repairs()
-    from release_check import check_rules
-    check_rules()
-    assert_editorial_highlights()
-    assert_llm_transient_recovery()
-    assert_media_resource_limits()
-    assert_asr_timeline_guards()
-    assert_concurrent_transcript_metadata()
-    assert_transcript_timeline_guards()
-    assert_media_failure_guards()
-    assert_recording_stop_guards()
-    assert_fast_recording_exit()
-    assert_recording_startup_retries()
-    assert_clip_seek_guards()
-    assert_hikami_glossary_workflow()
-    assert_hikami_search_transport()
-    assert_streamer_knowledge()
-    assert_glossary_room_choices()
-    assert_hikami_recording_flow()
-    assert_recording_deletion()
-    assert_clip_deletion()
-    assert_batch_cleanup()
-    assert_room_account_backoff()
-    assert_replay_discovery()
-    assert_replay_import_workflow()
-    app.run_self_test()
-    assert_packaging_collects_ttkbootstrap_assets()
-    assert_ttkbootstrap_widget_names_are_compatible()
-    assert_settings_are_grouped_into_compact_navigation()
-    assert_basic_automation_surface_matches_workflow()
-    assert_workbench_is_the_first_screen()
-    assert_visual_system_has_consistent_surfaces()
-    assert_character_art_assets()
+    if options.unit and (options.render_check or options.media_check):
+        parser.error("--unit 不能与额外的渲染或媒体检查同时使用")
+    for check in (*UNIT_CHECKS, *SERVICE_CHECKS):
+        check()
+    if options.unit:
+        print("Offline unit and service checks passed")
+        raise SystemExit(0)
+    assert_qt_packaging()
     assert_readme_uses_current_settings_labels()
-    assert_close_releases_logging_handlers()
     assert_asr_model_setup()
     assert_ai_model_setup()
-    # ttkbootstrap 的 Style 绑定首个 Tcl 解释器；每组桌面检查使用独立进程。
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_bilibili_account_setup()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_advanced_settings()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_hikami_glossary_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import workflow_test; workflow_test.check_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_embedded_player_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_desktop_polish()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_native_motion()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
-    subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_ui_responsiveness()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+    assert_bilibili_account_setup()
+    if options.legacy_ui:
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_legacy_workbench_controls()"], cwd=Path(__file__).parent, check=True, timeout=60)
+        assert_visual_system_has_consistent_surfaces()
+        assert_character_art_assets()
+        assert_ai_model_setup(legacy_ui=True)
+        # ttkbootstrap 的 Style 绑定首个 Tcl 解释器；每组桌面检查使用独立进程。
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_bilibili_account_setup(legacy_ui=True)"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_advanced_settings()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_hikami_glossary_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import workflow_test; workflow_test.check_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_embedded_player_desktop()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_desktop_polish()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_native_motion()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", "import self_test; self_test.assert_ui_responsiveness()"], cwd=Path(__file__).resolve().parent, check=True, timeout=60)
     if options.render_check:
         assert_reference_rendering_with_ffmpeg(options.render_check.resolve())
     if options.media_check:

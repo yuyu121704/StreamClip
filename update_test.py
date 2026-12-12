@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -19,7 +20,11 @@ import zipfile
 import app_updates as updates
 
 
-def release(version="2099.01.01", **changes):
+_major, _minor = updates.VERSION.split(".")
+NEXT_VERSION = f"{_major}.{int(_minor) + 1}"
+
+
+def release(version=NEXT_VERSION, **changes):
     tag = "v" + version
     result = {"tag_name": tag, "published_at": "2026-09-19T05:06:54Z", "draft": False, "prerelease": False,
               "body": "## 离线测试版本\n\n- 修复离线测试问题。\n- 保留所有测试数据。",
@@ -54,7 +59,7 @@ def rejected(work, text=""):
 
 
 def check_public_release():
-    tag = "v2099.01.01"
+    tag = "v" + NEXT_VERSION
     page = f"{updates.RELEASES_URL}/tag/{tag}"
     latest = updates.RELEASES_URL + "/latest"
     feed_url = updates.RELEASES_URL + ".atom"
@@ -62,7 +67,7 @@ def check_public_release():
     package_url = f"{updates.RELEASES_URL}/download/{tag}/{name}"
     checksum_url = f"{updates.RELEASES_URL}/download/{tag}/SHA256SUMS.txt"
     feed = f"""<feed xmlns="http://www.w3.org/2005/Atom">
-        <entry><link rel="alternate" href="{updates.RELEASES_URL}/tag/v2100.01.01"/>
+        <entry><link rel="alternate" href="{updates.RELEASES_URL}/tag/v99.10"/>
         <title>Newer numeric-tag prerelease</title><content>Must not become latest</content></entry>
         <entry><link rel="alternate" href="{page}"/><title>Not a version number</title>
         <updated>2099-01-01T00:00:00Z</updated>
@@ -97,16 +102,17 @@ def check_public_release():
             calls.clear()
             api_error = urllib.error.HTTPError(updates.API_URL, failure, "", {}, None) if failure else urllib.error.URLError("offline API")
             rows = updates.fetch_releases()
-            assert len(rows) == 1 and rows[0]["version"] == "2099.01.01"
+            assert len(rows) == 1 and rows[0]["version"] == NEXT_VERSION
             assert rows[0]["source"] == "release-page" and rows[0]["date"] == "2099-01-01"
             assert rows[0]["notes"] == "Release notes\nFix & verify\nPreserve settings"
             assert rows[0]["package"] == {"url": package_url, "sha256": "a" * 64, "size": 512}
             assert calls == [(updates.API_URL, "GET"), (latest, "HEAD"), (feed_url, "GET"),
                              (checksum_url, "GET"), (package_url, "HEAD")]
-        for bad_feed in (b"<html>offline</html>", b"<feed", b"x" * (8 * 1024 * 1024 + 1)):
+        for bad_feed in (b"<html>offline</html>", b"<feed", b"<!DOCTYPE feed>" + feed,
+                         b"x" * (8 * 1024 * 1024 + 1)):
             routes[feed_url] = (bad_feed, feed_url, {})
             row = updates.fetch_releases()[0]
-            assert row["version"] == "2099.01.01" and row["package"]
+            assert row["version"] == NEXT_VERSION and row["package"]
             assert "发布页面" in row["notes"]
         routes[feed_url] = urllib.error.URLError("offline feed")
         assert updates.fetch_releases()[0]["package"]
@@ -116,7 +122,7 @@ def check_public_release():
             calls.clear()
             routes[checksum_url] = (bad_checksum, checksum_url, {})
             row = updates.fetch_releases()[0]
-            assert row["version"] == "2099.01.01" and not row["package"]
+            assert row["version"] == NEXT_VERSION and not row["package"]
             assert (package_url, "HEAD") not in calls
         for marker in ("  ", " *"):
             routes[checksum_url] = ((("A" * 64) + marker + name).encode(), checksum_url, {})
@@ -153,16 +159,50 @@ def check_public_release():
     rejected(lambda: redirect.redirect_request(request, None, 302, "", {}, "https://evil.test/update"))
     for error in (TimeoutError("offline timeout"), IncompleteRead(b"partial")):
         with patch.object(updates, "open_release", return_value=io.BytesIO()) as opener, \
-             patch.object(updates, "fetch_latest_release", return_value=[{"version": "2099.01.01"}]) as public:
+             patch.object(updates, "fetch_latest_release", return_value=[{"version": NEXT_VERSION}]) as public:
             # Exercise a body read failure after headers were already received.
             with patch.object(opener.return_value, "read", side_effect=error):
-                assert updates.fetch_releases()[0]["version"] == "2099.01.01"
+                assert updates.fetch_releases()[0]["version"] == NEXT_VERSION
             public.assert_called_once()
+
+
+def powershell_test_hosts():
+    required = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    extra = os.environ.get("LIVECLIP_TEST_POWERSHELL")
+    if not extra:
+        return [required]
+    resolved = shutil.which(extra)
+    if not resolved:
+        raise FileNotFoundError(f"Additional PowerShell test host not found: {extra}")
+    extra_path = Path(resolved)
+    return [required] if extra_path.samefile(required) else [required, extra_path]
 
 
 def check_windows_installer(folder):
     if os.name != "nt":
         return
+    required = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    with patch.dict(os.environ, LIVECLIP_TEST_POWERSHELL=str(required)):
+        assert powershell_test_hosts() == [required]
+    with patch.dict(os.environ, LIVECLIP_TEST_POWERSHELL=str(updates.sys.executable)):
+        assert powershell_test_hosts() == [required, Path(updates.sys.executable)]
+    hosts = powershell_test_hosts()
+    if os.environ.get("LIVECLIP_TEST_ONLY_PWSH7") == "1":
+        hosts = [Path(os.environ['PROGRAMFILES']) / 'PowerShell/7/pwsh.exe']
+    for index, shell in enumerate(hosts):
+        root = folder / f"host-{index}"
+        root.mkdir()
+        if not getattr(updates.sys, "frozen", False):
+            # The source launcher is distributed only with the Python checkout.
+            startup = Path(__file__).with_name("startup_test.ps1")
+            completed = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                        "-File", startup, "-TestRoot", root / "startup"], capture_output=True, timeout=60)
+            assert completed.returncode == 0, (str(shell), completed.stderr)
+        check_installer_replacement(root, shell)
+        print(f"Offline PowerShell checks passed in {shell}")
+
+
+def check_installer_replacement(folder, powershell):
     helper = Path(updates.__file__).with_name("install-update.ps1")
     root = folder / "安装 [test] ' 空格"
     root.mkdir()
@@ -172,7 +212,7 @@ def check_windows_installer(folder):
     staged = stage / target.name
     plan = stage / "plan.json"
     plan_data = {"target": str(target), "staged": str(staged), "sha256": hashlib.sha256(b"new exe").hexdigest(),
-                 "pid": 2147483600, "version": "2099.01.01"}
+                 "pid": 2147483600, "version": NEXT_VERSION}
     source = str(helper).replace("'", "''")
     job_path = str(plan).replace("'", "''")
     # Only launching is intercepted; validation, hashing, backup, replacement and rollback are real.
@@ -187,7 +227,6 @@ def check_windows_installer(folder):
     }}
     try {{ Install-StreamClipUpdate '{job_path}' }} catch {{ Write-Output $_.Exception.Message }}
     """
-    powershell = os.environ.get("LIVECLIP_TEST_POWERSHELL") or str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
     for mode in ("success", "hash", "restart", "outside"):
         target.write_bytes(b"old exe")
         staged.write_bytes(b"new exe" if mode != "hash" else b"corrupted exe")
@@ -216,17 +255,24 @@ def run():
     assert history_keys == sorted(set(history_keys), reverse=True), "Release history must be unique and newest first"
     assert updates.version_key("v2026.09.19.10") > updates.version_key("2026.09.19.2")
     assert updates.version_key("2026.09.19") == updates.version_key("2026.09.19.0")
-    for bad in ("", "latest", "2026.9", "v2026.09.19-beta", "2026.09.19.2.1", "../../2.0.0"):
-        rejected(lambda: updates.version_key(bad))
-    assert updates.LOCAL_HISTORY[0]["date"] == "-".join(updates.VERSION.split(".")[:3])
+    assert updates.version_key("v2.0") > updates.version_key("1.10") > updates.version_key("1.9")
+    assert updates.version_key("1.1") > updates.version_key("2026.12.12.16")
+    for bad in (None, "", "latest", "1", "1.01", "1.2.3", "1.2-beta", "2026.9", "2026.02.30",
+                "v2026.09.19-beta", "2026.09.19.2.1", "../../2.0.0"):
+        rejected(lambda *, bad=bad: updates.version_key(bad))
+    assert updates.LOCAL_HISTORY[0]["version"].count(".") == 1
+    assert updates.trusted_url(f"{updates.RELEASES_URL}/tag/v2026.12.12.16")
     assert len(updates.release_history()) >= 4
-    rows = updates.parse_releases([release("2026.09.19"), release(), release("2100.1.1", prerelease=True),
-                                   release("2101.1.1", draft=True), release("unknown")])
-    assert [row["version"] for row in rows] == ["2099.01.01", "2026.09.19"]
-    assert len([row for row in updates.release_history(rows) if row["current"]]) == 1
+    rows = updates.parse_releases([release("2026.09.19"), release(), release("99.9", prerelease=True),
+                                   release("99.10", draft=True), release("unknown")])
+    assert [row["version"] for row in rows] == [NEXT_VERSION, "2026.09.19"]
+    history = updates.release_history(rows)
+    assert [row["version"] for row in history[:2]] == [NEXT_VERSION, updates.VERSION]
+    assert sum(row["current"] for row in history) == 1 and history[1]["current"]
+    assert not history[1]["legacy"] and history[-1]["legacy"]
     assert "修复离线测试" in rows[0]["summary"] and rows[0]["package"]
     for invalid in (None, {}, [1]):
-        rejected(lambda: updates.parse_releases(invalid))
+        rejected(lambda *, invalid=invalid: updates.parse_releases(invalid))
     for field, value in (("digest", None), ("digest", "md5:bad"), ("size", True), ("size", -1),
                          ("browser_download_url", "https://example.org/payload.exe")):
         item = release()
@@ -236,14 +282,14 @@ def run():
                 "file:///C:/payload", "https://user:secret@api.github.com/repos/" + updates.REPOSITORY + "/releases",
                 "https://github.com/other/project/releases/download/v1/file", updates.API_URL + "#bad",
                 "https://github.com/" + updates.REPOSITORY + "/releases/download/../evil"):
-        rejected(lambda: updates.trusted_url(url))
+        rejected(lambda *, url=url: updates.trusted_url(url))
     redirect = updates.ReleaseRedirect()
     request = urllib.request.Request(updates.API_URL)
     rejected(lambda: redirect.redirect_request(request, None, 302, "", {}, "https://evil.test/payload"))
     response = redirect.redirect_request(request, None, 302, "", {}, "https://release-assets.githubusercontent.com/test?sig=public")
     assert response.full_url.startswith("https://release-assets.githubusercontent.com/")
     with patch.object(updates, "open_release", return_value=io.BytesIO(json.dumps([release()]).encode())) as opener:
-        assert updates.fetch_releases()[0]["version"] == "2099.01.01"
+        assert updates.fetch_releases()[0]["version"] == NEXT_VERSION
         opener.assert_called_once_with(updates.API_URL)
     with patch.object(updates, "open_release", return_value=io.BytesIO(b"<html>offline</html>")) as opener:
         rejected(updates.fetch_releases, "无法解析")
@@ -257,6 +303,12 @@ def run():
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         root = Path(directory)
         (root / "data").mkdir()
+        changelog = root / "CHANGELOG.md"
+        changelog.write_text("## v1.10 (2026-12-11)\nA\n## v1.9 (2026-12-12)\nB\n## v2026.12.12.16\nC", encoding="utf-8")
+        assert [row["date"] for row in updates.read_changelog(changelog)] == ["2026-12-11", "2026-12-12", "2026-12-12"]
+        for title in ("v1.2", "v1.2 (2026-02-30)", "v1.1 (2026-12-12)", "v2026.12.12.16"):
+            changelog.write_text(f"## {title}\nA\n## v1.1 (2026-12-12)\nB", encoding="utf-8")
+            rejected(lambda: updates.read_changelog(changelog))
         protected = root / "data/config.json"
         protected.write_bytes(b"offline user settings")
         executable = root / "StreamClip.exe"
@@ -269,6 +321,9 @@ def run():
             with patch.object(updates, "open_release", return_value=io.BytesIO(data)):
                 return updates.download_release(row, root, cancel, lambda *_: None)
 
+        with patch.object(updates, "open_release") as opener:
+            rejected(lambda: updates.download_release(rows[1], root, cancel, lambda *_: None), "只能安装")
+            opener.assert_not_called()
         staged = download(package_bytes())
         assert updates.file_hash(staged["path"]) == staged["sha256"]
         assert executable.read_bytes() == b"old exe" and protected.read_bytes() == b"offline user settings"
@@ -280,12 +335,12 @@ def run():
             rejected(lambda: updates.download_release(row, root, cancel, lambda *_: None), "校验失败")
         for data in (b"broken zip", package_bytes(("../StreamClip.exe",)), package_bytes(("/StreamClip.exe",)),
                      package_bytes(("a/StreamClip.exe", "b/StreamClip.exe")), package_bytes(executable=b"not executable")):
-            rejected(lambda: download(data))
+            rejected(lambda *, data=data: download(data))
         cancel.set()
         rejected(lambda: download(good))
         cancel.clear()
         assert len(list((root / "data/updates").iterdir())) == 1, "Failed downloads left files behind"
-        with patch.object(updates, "VERSION", "2099.01.01"):
+        with patch.object(updates, "VERSION", NEXT_VERSION):
             rejected(lambda: download(good), "只能安装")
         with patch.object(updates.sys, "frozen", False, create=True):
             rejected(lambda: updates.launch_installer(staged), "源码版")

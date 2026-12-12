@@ -18,32 +18,19 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from safe_xml import parse_public_xml
+from streamclip.history import release_history as read_changelog, version_key
 
 
-VERSION = "2026.11.18.1"
+if getattr(sys, "frozen", False):
+    LOCAL_HISTORY = json.loads(Path(__file__).with_name("local_history.json").read_text(encoding="utf-8"))
+else:
+    LOCAL_HISTORY = read_changelog(Path(__file__).with_name("CHANGELOG.md"))
+VERSION = LOCAL_HISTORY[0]["version"]
 REPOSITORY = "yuyu121704/StreamClip"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
 MAX_PACKAGE_SIZE = 1024 * 1024 * 1024
-LOCAL_HISTORY = [
-    {"version": VERSION, "date": "2026-11-18", "summary": "自动投稿和重试固定为仅自己可见，手动投稿沿用所选可见性。录制独立于后台处理任务启动。投稿保留标题标点，修复术语重复校正、并发转写信息串用和同一账号重复触发风控请求。"},
-    {"version": "2026.10.08.1", "date": "2026-10-08", "summary": "完成字幕时间轴与快速退出修复的发布验收；修正界面压力测试的预热范围和缩放轨迹，避免清空采样导致尺寸突跳。保留原有显示效果、完整界面与后台任务，旧成片不自动更新。"},
-    {"version": "2026.10.07.1", "date": "2026-10-07", "summary": "合并字幕时间轴与快速退出修复：保留音频空档，拒绝复用未验证的旧转写；确认退出后取消媒体任务并停止子进程，保留原始录播分段，不再等待耗时合并和完整校验。旧字幕与已发布稿件不自动更新，保留的录播分段仍需后续处理。"},
-    {"version": "2026.10.06.1", "date": "2026-10-06", "summary": "修复录播时间戳空档在提取识别音频时被压掉、导致后续字幕提前的问题；保留延迟开声和空档，VAD 使用同一时间轴。旧音频重新提取，未验证的旧转写不能复用或继续生成字幕切片；主动重新处理时提示云端识别费用，已有成片和稿件不自动修改。"},
-    {"version": "2026.09.25.1", "date": "2026-09-25", "summary": "修复直播刚开播时流地址短暂失效导致的录制失败；混合视频编码分段在音频参数一致时复制 AAC 时间线，避免长录播音轨被重新编码后截断，并继续执行严格校验。"},
-    {"version": "2026.09.24.2", "date": "2026-09-24", "summary": "录播、切片支持按当前筛选一键删除；任务支持一键清理已结束记录。确认后逐项检查，保留正在处理或删除失败的项目，以及投稿历史和任务去重数据。"},
-    {"version": "2026.09.24.1", "date": "2026-09-24", "summary": "修复直播断流后的双重重连：重新获取地址并另存分段，避免新 FLV 流续接到旧流导致包错位和坏帧；保留严格音视频校验，旧损坏录播提示先修复再重试。"},
-    {"version": "2026.09.22.2", "date": "2026-09-22", "summary": "竖屏切片改为16:9横向排版：左侧完整人物画面，右侧黑底居中白字绿边字幕；保留字幕时间轴，横屏沿用原样式。"},
-    {"version": "2026.09.22.1", "date": "2026-09-22", "summary": "修复竖屏切片字幕过大：按显示宽度缩放字号和描边，保留上下边距比例，识别旋转视频；横屏字幕样式保持不变。"},
-    {"version": "2026.09.20.3", "date": "2026-09-20", "summary": "降低媒体处理内存：限制 FFmpeg 解码、滤镜和编码线程，多项处理排队执行；保留分辨率、帧率、画质参数、字幕与严格校验。"},
-    {"version": "2026.09.20.2", "date": "2026-09-20", "summary": "修复部分 H.264 录播从中间切片时缺少参考帧导致失败；自动从头解码重试，保留字幕时间轴和严格媒体校验。"},
-    {"version": "2026.09.20.1", "date": "2026-09-20", "summary": "录制正常收尾；有限修复末尾损坏视频包并严格校验，避免异常帧率转码；失败保留分段时长。"},
-    {"version": "2026.09.19.3", "date": "2026-09-19", "summary": "修复 GitHub API 受限时无法检查版本，保留正式版识别和更新包校验。"},
-    {"version": "2026.09.19.2", "date": "2026-09-19", "summary": "新增版本中心：历史版本、更新检查与提醒、校验下载及安装重启。"},
-    {"version": "2026.09.19.1", "date": "2026-09-19", "summary": "使用 Windows DPAPI 保护凭据，完善源码启动器和启动异常日志。"},
-    {"version": "2026.09.19", "date": "2026-09-19", "summary": "精简切片列表载荷，修复反复刷新引起的界面内存上涨。"},
-    {"version": "2026.09.18", "date": "2026-09-18", "summary": "首个公开版本，包含直播录制、AI 切片、成片预览与队列投稿。"},
-]
 
 
 class DownloadCancelled(Exception):
@@ -58,14 +45,6 @@ class ReleaseUnavailable(ValueError):
     pass
 
 
-def version_key(value):
-    match = re.fullmatch(r"v?(\d{1,6}\.\d{1,6}\.\d{1,6}(?:\.\d{1,6})?)", str(value))
-    if not match:
-        raise ValueError("不支持的版本号")
-    parts = tuple(map(int, match[1].split(".")))
-    return parts + (0,) * (4 - len(parts))
-
-
 def trusted_url(url, asset=False):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in {None, 443} or parsed.fragment:
@@ -76,9 +55,12 @@ def trusted_url(url, asset=False):
         raise ValueError("更新地址不可信")
     allowed = host == "api.github.com" and path == f"/repos/{REPOSITORY}/releases"
     allowed |= host == "github.com" and path.startswith(f"/{REPOSITORY}/releases/download/")
-    allowed |= host == "github.com" and not parsed.query and (
-        path in {f"/{REPOSITORY}/releases/latest", f"/{REPOSITORY}/releases.atom"}
-        or re.fullmatch(rf"/{re.escape(REPOSITORY)}/releases/tag/v?\d{{1,6}}\.\d{{1,6}}\.\d{{1,6}}(?:\.\d{{1,6}})?", path) is not None)
+    if host == "github.com" and not parsed.query:
+        allowed |= path in {f"/{REPOSITORY}/releases/latest", f"/{REPOSITORY}/releases.atom"}
+        tag_prefix = f"/{REPOSITORY}/releases/tag/"
+        if path.startswith(tag_prefix):
+            version_key(path.removeprefix(tag_prefix))
+            allowed = True
     allowed |= asset and host == "release-assets.githubusercontent.com"
     if not allowed:
         raise ValueError("更新地址不可信")
@@ -116,9 +98,11 @@ def release_history(remote=()):
     rows = {version_key(r["version"]): dict(r, notes=r["summary"], url="", published=False) for r in LOCAL_HISTORY}
     for row in remote:
         rows[version_key(row["version"])] = dict(row)
+    current = version_key(VERSION)
     for key, row in rows.items():
-        row["current"] = key == version_key(VERSION)
-    return sorted(rows.values(), key=lambda row: version_key(row["version"]), reverse=True)
+        row["current"] = key == current
+        row["legacy"] = key[0] == 0
+    return [rows[key] for key in sorted(rows, reverse=True)]
 
 
 def parse_releases(payload):
@@ -195,7 +179,7 @@ def fetch_latest_release():
     item = {"tag_name": tag, "body": "完整更新说明请查看发布页面。"}
     try:
         atom = "{http://www.w3.org/2005/Atom}"
-        feed = ET.fromstring(read_release(RELEASES_URL + ".atom"))
+        feed = parse_public_xml(read_release(RELEASES_URL + ".atom"))
         for entry in feed.findall(atom + "entry"):
             if any(link.get("rel") == "alternate" and link.get("href") == url for link in entry.findall(atom + "link")):
                 notes = ReleaseNotes()
@@ -342,7 +326,7 @@ def launch_installer(staged):
     plan.write_text(json.dumps({"target": str(target), "staged": str(source), "sha256": staged["sha256"],
                                "pid": os.getpid(), "version": staged["version"]}), encoding="utf-8")
     (source.parent / "ready").unlink(missing_ok=True)
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     process = subprocess.Popen([str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(helper), "-Plan", str(plan)],
                                cwd=target.parent, creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
     deadline = time.monotonic() + 20

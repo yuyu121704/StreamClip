@@ -1,0 +1,14 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 112
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["streamclip/history.py", "streamclip/states.py", "streamclip/recording_files.py", "streamclip/config.py"]
+explicit_package_bases = true
+follow_imports = "skip"
+check_untyped_defs = true
+warn_unused_ignores = true

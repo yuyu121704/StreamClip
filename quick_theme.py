@@ -1,5 +1,7 @@
 """Bundled Qt skins; appearance is saved separately from business settings."""
 
+import ctypes
+import os
 import json
 import logging
 from pathlib import Path
@@ -7,6 +9,14 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from app import write_json_atomic
+
+
+def motion_enabled() -> bool:
+    """Read Windows' client-area animation preference; never change it."""
+    if os.name != "nt":
+        return False
+    enabled = ctypes.c_int()
+    return bool(ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0) and enabled.value)
 
 
 SKINS = {

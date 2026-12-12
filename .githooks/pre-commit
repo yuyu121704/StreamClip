@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' | xargs -0 -r python -m ruff check --force-exclude --
+python -m mypy

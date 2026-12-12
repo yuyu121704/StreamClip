@@ -1,12 +1,19 @@
 # 第三方代码与授权
 
-项目源码按 GPL-3.0 分发，全文见根目录 [LICENSE](LICENSE)。此声明不代表已取得第三方角色、立绘或参考图的授权。
+## 歌切与本地语音识别
 
-## 皮肤与生成素材
+歌声检测、声纹比对和本地歌词转写使用 sherpa-onnx 及三个独立模型。录播本地转写可选 Paraformer-Large 配合 Silero VAD 和 CT-Transformer，或 MOSS-Transcribe-Diarize 配合歌切共用的 CAM++。模型来源与许可见[本地模型说明](licenses/song-audio-models.md)。
 
-当前「极昼」与「黑夜」皮肤使用独立生成的太阳娘、月亮娘和地貌图片；通用应用图标也未使用角色参考图。五张原图的 `references` 均为空，生成通道、提示词与哈希记录在 `assets/ui/generation-provenance.json`，九项最终图片的派生配方与哈希记录在 `assets/ui/art-provenance.json`。
+Windows 发行包包含 [sherpa-onnx 2.0.2](https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.2) 和随其提供的 [Microsoft ONNX Runtime 1.28.2](https://github.com/microsoft/onnxruntime/tree/v1.28.2)。随包保留 [sherpa-onnx 的 Apache 2.0 许可](licenses/sherpa-onnx-LICENSE.txt)、[ONNX Runtime 的 MIT 许可](licenses/onnxruntime-LICENSE.txt)及其[第三方声明](licenses/onnxruntime-ThirdPartyNotices.txt)。
 
-旧版第三方角色图片及相应参考图派生件已从当前版本移除，不再打包；Git 历史未重写。详细范围见 [assets/ui/ASSET_RIGHTS.md](assets/ui/ASSET_RIGHTS.md)。生成记录不代表第三方权利保证，也不等同于对任何现有角色、商标或他人作品作出授权。
+MOSS 使用 [transcribe.cpp v0.6.0](https://github.com/handy-computer/transcribe.cpp/tree/v0.6.0)（[MIT 许可](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/LICENSE)），编译前应用 `tools/moss-runtime/low-memory.patch`。运行库及内含的 ggml、Silero VAD 和 miniz 的版权与许可见[随包声明](licenses/moss-runtime.txt)。[重建运行库](docs/development.md#moss-原生运行库)
+
+## 黑夜与极昼素材
+
+- 两套皮肤的地貌以及工作台太阳娘、月亮娘壁纸于 2026-09-18 使用已配置的 65535 生图通道 `gpt-image-2.5-flare` 独立生成，未提交参考图片，不使用原两套未获授权的角色设计或其派生图片。
+- `wallpaper-sun.png` 与 `wallpaper-moon.png` 是按用户反馈重新独立生成的日系动画少女工作台原图，替换此前偏成熟的人物版本；`wallpaper-day.png` 与 `wallpaper-night.png` 是地貌原图，页头是等比裁切派生图。通用应用图标沿用此前无参考图生成的素材。提示词、任务标识和哈希见 `assets/ui/generation-provenance.json`，实际资源及派生配方见 `assets/ui/art-provenance.json`。
+- 当前资源目录和 EXE 均不包含旧角色图片。
+- 这些生成记录说明来源和制作方式，不构成对生成素材可版权性、不侵权或服务条款的绝对保证。Lucide 图标与程序依赖仍按下述许可证保留声明。
 
 ## Lucide 图标
 
@@ -19,6 +26,10 @@
 - 界面使用 PySide6 / Qt 6.11.2，来源：[Qt for Python](https://www.qt.io/qt-for-python)、[PySide 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/)、[Qt 源码](https://code.qt.io/cgit/qt/)。本项目未修改 Qt/PySide6 库。
 - 随包保留 LGPLv3 许可证全文 `licenses/qt-LGPL-3.0.txt`；Qt 组件的具体许可证以各组件上游声明为准。项目自身的 GPLv3 声明见下文。
 - 内嵌播放器使用 Qt Multimedia 随带的 FFmpeg 7.1.5。运行库声明 LGPL 2.1 或更高版本；全文为 `licenses/ffmpeg-LGPL-2.1.txt`，对应源码见 [FFmpeg n7.1.5](https://github.com/FFmpeg/FFmpeg/tree/n7.1.5)。外部媒体处理仍使用用户已配置或 tools 目录中的 FFmpeg 程序。
+
+## PyAV
+
+媒体信息读取与封面抽帧使用 [PyAV 18.1.0](https://pypi.org/project/av/18.1.0/)。随包保留 [PyAV 的 BSD 声明](licenses/pyav-LICENSE.txt)。本次 Windows 构建使用其官方 wheel 所带的 [FFmpeg 8.1.2](https://github.com/FFmpeg/FFmpeg/tree/n8.1.2) 动态库，库报告 LGPL 3 或更高版本，包内含 LGPLv3 和 GPLv3 全文。外部 FFmpeg 与 FFprobe 仍单独配置。
 
 ## Hikami-Go
 
@@ -40,3 +51,8 @@
 本次移植范围是术语识别、回顾参考和候选审核流程，包括内置 Brave/Tavily 联网查词。上游的独立 Go 服务、外部 MCP 服务器管理、专栏/Opus 发布和针对少数游戏的可选百科摘要没有作为本软件功能引入。
 
 派生代码遵循 GPLv3。本源码目录包含这些改编的可读源代码与构建脚本；EXE 同时携带此声明和许可证。分发包含这些派生代码的版本时，应按 GPLv3 提供相应源代码、保留声明并遵守许可证条件。软件按许可证约定提供，不附带担保。
+
+## ncmrecognize
+
+- 歌切的网易云识曲使用原样编译的 Windows amd64 `ncmrecognize.exe`，在本机计算短音频的指纹并发送给网易云音乐匹配。
+- 对应源码为 [XiaoMengXinX/NeteaseCloudMusic-Audio-Recognize-Reverse 固定提交](https://github.com/XiaoMengXinX/NeteaseCloudMusic-Audio-Recognize-Reverse/tree/5d7f00f8e9029adad5ec3219b5ef0be38d703a02)。GPLv3、静态依赖声明和重建说明见 [ncmrecognize-LICENSES.txt](licenses/ncmrecognize-LICENSES.txt)。

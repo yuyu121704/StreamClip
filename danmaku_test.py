@@ -4,7 +4,6 @@ import base64
 import hashlib
 import io
 import json
-import socket
 import struct
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -86,7 +85,7 @@ def check_transport():
         ([response.replace(accept.encode(), b"invalid")], "握手校验失败"),
         ([response.replace(b"101 Switching Protocols", b"403 Forbidden")], "握手校验失败"),
         ([response.replace(b"Upgrade: websocket", b"Upgrade: other")], "握手校验失败"),
-        ([socket.timeout()], "timed out"),
+        ([TimeoutError()], "timed out"),
     ):
         sock = Mock()
         sock.recv.side_effect = chunks
@@ -94,7 +93,7 @@ def check_transport():
             if message == "timed out":
                 try:
                     value._connect_ws("chat.example", 443, False)
-                except socket.timeout:
+                except TimeoutError:
                     pass
                 else:
                     raise AssertionError("Handshake timeout was ignored")
@@ -128,7 +127,7 @@ def check_transport():
                 if boundary >= len(frame):
                     continue
                 value = collector()
-                chunks = ([frame[:boundary]] if boundary else []) + [socket.timeout(), frame[boundary:]]
+                chunks = ([frame[:boundary]] if boundary else []) + [TimeoutError(), frame[boundary:]]
                 sock = Mock()
                 sock.recv.side_effect = chunks
                 assert value._recv_ws_frame(sock) is None
@@ -142,7 +141,7 @@ def check_transport():
     ):
         sock = Mock()
         sock.recv.return_value = frame
-        fails(lambda: collector()._recv_ws_frame(sock), message)
+        fails(lambda *, sock=sock: collector()._recv_ws_frame(sock), message)
     assert list(app.iter_bili_packets(struct.pack(">IHHII", 0, 0, 1, 8, 1))) == []
 
 
@@ -209,14 +208,14 @@ def check_sessions():
         clock = [0]
         replies = [auth_reply] if authenticated else []
 
-        def idle(_sock):
+        def idle(_sock, *, clock=clock, replies=replies):
             if replies:
                 return True, 2, replies.pop()
             clock[0] += 31
             return None
 
         sock = Mock()
-        with patch.object(client, "danmaku_info", return_value=info), patch.object(value, "_connect_ws", return_value=sock), patch.object(value, "_recv_ws_frame", side_effect=idle), patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+        with patch.object(client, "danmaku_info", return_value=info), patch.object(value, "_connect_ws", return_value=sock), patch.object(value, "_recv_ws_frame", side_effect=idle), patch.object(app.time, "monotonic", side_effect=lambda *, clock=clock: clock[0]):
             fails(value._run_websocket, expected)
         if authenticated:
             assert sock.sendall.call_count == 3  # Auth, initial heartbeat, scheduled heartbeat.
@@ -279,6 +278,22 @@ def check_recovery():
     value.emit.assert_not_called()
 
 
+def check_recent_deduplication():
+    value = collector()
+    recent = {"text": "repeated", "offset": 199_999}
+    oldest = {"text": "repeated", "offset": 0}
+    with open(app.os.devnull, "w", encoding="utf-8") as value._file:
+        for offset in range(200_000):
+            value._write({"text": "repeated", "offset": offset})
+    assert len(value._seen) == 20_000
+    value._file = CapturedFile()
+    value._write(recent)
+    assert not value._file.getvalue()
+    value._write(oldest)
+    value._write(oldest)
+    assert len(value._seen) == 20_000 and json.loads(value._file.getvalue())["offset"] == 0
+
+
 def check_room_resolution():
     with app.tempfile.TemporaryDirectory(prefix="danmaku-room-check-") as folder:
         settings = app.Settings(base_dir=folder, auto_slice=False, auto_recover_recording=False)
@@ -303,12 +318,113 @@ def check_room_resolution():
             service.executor.shutdown(wait=True)
 
 
+def check_capture_timeline():
+    from streamclip.bilibili.danmaku import align_live_danmaku
+
+    with app.tempfile.TemporaryDirectory(prefix="danmaku-clock-") as folder:
+        path = Path(folder) / "danmaku.jsonl"
+        offsets = [0, 3, 6, 21, 23, 52, 60]
+        path.write_text("".join(json.dumps({"clock_version": 2, "offset": n, "text": str(n)}) + "\n"
+                                for n in offsets), encoding="utf-8")
+        before = path.read_bytes()
+        fails(lambda: align_live_danmaku(path, [2, 20, 50], [4, -1], 11), "时长无效")
+        assert path.read_bytes() == before
+        for _ in range(2):
+            align_live_danmaku(path, [2, 20, 50], [4, 7], 11)
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            assert [item["capture_offset"] for item in rows] == offsets
+            assert [item["offset"] for item in rows] == [None, 1, None, 5, None, 9, None]
+            assert [item["offset"] for item in app.load_danmaku_sidecar(path, 11)] == [1, 5, 9]
+        path.write_text(path.read_text(encoding="utf-8") + "{\n", encoding="utf-8")
+        before = path.read_bytes()
+        try:
+            align_live_danmaku(path, [2, 20, 50], [4, 7], 11)
+        except ValueError:
+            assert path.read_bytes() == before, "a damaged row must never truncate the original"
+        else:
+            raise AssertionError("invalid capture accepted")
+
+
+def check_local_import():
+    with app.tempfile.TemporaryDirectory(prefix="danmaku-import-") as folder:
+        root = Path(folder)
+        settings = app.Settings(base_dir=folder)
+        settings.ensure_dirs()
+        db = app.Database(root / "app.db")
+        service = app.RecorderService(settings, db, app.queue.Queue())
+        source = root / "example.mp4"
+        source.write_bytes(b"offline media")
+        attachment = root / "chat.txt"
+        attachment.write_text('<?xml version="1.0"?><i><d p="2,1,1,1,1,1,42,1">test</d></i>', encoding="utf-8-sig")
+        reference = root / "replay.jsonl"
+        assert app.convert_bilibili_danmaku(attachment, reference, 10) == 1
+        expected = app.load_danmaku_sidecar(reference, 10)
+        legacy = root / "legacy.danmaku.jsonl"
+        legacy.write_bytes(attachment.read_bytes())
+        try:
+            with patch.object(service, "_schedule_task", side_effect=lambda _, work: work()), patch.object(service.ffmpeg, "duration", return_value=10), patch.object(service, "emit") as emit:
+                task_id = service.import_media(source, attachment, auto_analyze=False)
+                task = db.get_task(task_id)
+                result = json.loads(task["result_json"])
+                record = db.get_recording(result["recording_id"])
+                sidecar = Path(record["danmaku_path"])
+                assert app.load_danmaku_sidecar(sidecar, 10) == expected and json.loads(sidecar.read_text(encoding="utf-8"))["text"] == "test"
+                assert result["danmaku_count"] == 1 and "1 条" in task["message"]
+                assert app.load_danmaku_sidecar(legacy, 10) == expected and legacy.read_bytes() == attachment.read_bytes()
+
+                # A completed import can receive a corrected attachment without renaming the media.
+                jsonl = root / "chat.jsonl"
+                jsonl.write_text('{"offset":3,"text":"new","extra":"keep"}\n', encoding="utf-8")
+                service.import_media(source, jsonl, title="renamed", auto_analyze=False)
+                assert sidecar.read_text(encoding="utf-8") == jsonl.read_text(encoding="utf-8")
+                assert db.get_recording(record["id"])["danmaku_path"] == str(sidecar)
+                for data in (b"<i>", b"<i></i>", b"invalid"):
+                    attachment.write_bytes(data)
+                    service.import_media(source, attachment, auto_analyze=False)
+                    task = db.get_task(task_id)
+                    assert task["status"] == "complete" and "0 条" in task["message"]
+                    assert any(call.args[0] == "warning" for call in emit.call_args_list)
+                    assert sidecar.read_text(encoding="utf-8") == jsonl.read_text(encoding="utf-8")
+                    emit.reset_mock()
+                attachment.unlink()
+                service.import_media(source, attachment, auto_analyze=False)
+                assert "0 条" in db.get_task(task_id)["message"] and sidecar.is_file()
+                assert len(db.list_recordings()) == 1
+                service.delete_recording(record["id"])
+                assert source.is_file() and not db.list_recordings()
+                assert service.import_media(source, auto_analyze=False) == task_id
+                restored = db.get_recording(record["id"])
+                assert not restored["deleted"] and Path(restored["path"]).read_bytes() == source.read_bytes()
+                cancelled = root / "cancel.mp4"
+                cancelled.write_bytes(b"c" * (5 * 1024 * 1024))
+                with patch.object(service, "analyze_recording") as analyze:
+                    with patch.object(service, "_task_cancelled", side_effect=[False, True]):
+                        tid = service.import_media(cancelled)
+                    assert db.get_task(tid)["status"] == "cancelled" and cancelled.is_file()
+                    assert not list(settings.recordings_path.glob("cancel*")) and len(db.list_recordings()) == 1
+                    complete = db.complete_task_if_active
+
+                    def cancel_at_commit(task_id, message, result):
+                        db.request_task_cancel(task_id)
+                        return complete(task_id, message, result)
+
+                    with patch.object(db, "complete_task_if_active", side_effect=cancel_at_commit):
+                        assert service.import_media(cancelled) == tid
+                    assert db.get_task(tid)["status"] == "cancelled" and len(db.list_recordings()) == 2
+                    analyze.assert_not_called()
+        finally:
+            service.executor.shutdown(wait=True)
+
+
 def run():
     check_identity()
     check_transport()
     check_sessions()
     check_recovery()
+    check_recent_deduplication()
     check_room_resolution()
+    check_capture_timeline()
+    check_local_import()
     print("Danmaku checks passed: account-bound auth, upgrade, partial frames, heartbeat, polling and reconnect")
 
 

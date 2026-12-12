@@ -1,0 +1,1 @@
+"""StreamClip source regression suite."""

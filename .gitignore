@@ -40,11 +40,13 @@ dist/
 *.spec
 *.exe
 *.dll
+tools/song-models/
 *.zip
 *.mp4
 *.mkv
 *.flv
 *.ts
+!translations/ui-test.ts
 *.mp3
 *.wav
 *.srt

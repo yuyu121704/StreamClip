@@ -2,7 +2,7 @@ param([switch]$CheckOnly)
 
 $ErrorActionPreference = 'Stop'
 $appRoot = $PSScriptRoot
-$probe = "import sys,struct,venv,ensurepip,tkinter,ssl,sqlite3; assert (3,11) <= sys.version_info[:2] < (3,14) and struct.calcsize('P') == 8; print(sys.executable)"
+$probe = "import sys,struct,venv,ensurepip,ssl,sqlite3; assert (3,11) <= sys.version_info[:2] < (3,14) and struct.calcsize('P') == 8; print(sys.executable)"
 
 function Find-Python {
     param([string[]]$Candidates)
@@ -104,7 +104,7 @@ function Start-StreamClip {
                 Install-Python -Cache $cache
                 $basePython = Get-SystemPython
             }
-            if (-not $basePython) { throw 'Python 3.11-3.13 (64-bit, with Tcl/Tk and pip) is required. See README.md.' }
+            if (-not $basePython) { throw 'Python 3.11-3.13 (64-bit, with pip) is required. See README.md.' }
             if (Test-Path -LiteralPath $venv) {
                 # Preserve a moved/broken environment, never recursively delete it.
                 $resolved = (Resolve-Path -LiteralPath $venv).Path
@@ -127,7 +127,8 @@ for line in Path('requirements.txt').read_text(encoding='utf-8-sig').splitlines(
     if line:
         name, version = line.split('==')
         assert m.version(name) == version, name + ' version mismatch'
-import app, quick_ui
+import app, quick_ui, av
+import sherpa_onnx
 from PySide6 import QtMultimedia
 print('Python packages and Qt runtime imports: OK')
 '@

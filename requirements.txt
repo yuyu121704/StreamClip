@@ -1,10 +1,11 @@
 # coding: utf-8
-# DashScope 云端 ASR 使用 Python 标准库 HTTP，无需安装本地 ASR 模型。
+# DashScope 云端 ASR 使用标准库 HTTP。本地 ASR 和歌切共用 sherpa-onnx。
 # 固定已验证的直接依赖；打包工具见 requirements-build.txt。
 Pillow==12.1.1
-ttkbootstrap==2.2.2
+av==18.1.0
 # 第一阶段 Qt Quick 录播页，与原业务服务共用数据。
 PySide6==6.11.2
 # 在本机生成登录二维码，不向第三方服务发送登录链接。
 qrcode==8.2
+sherpa-onnx==2.0.2
 # 可选：inaSpeechSegmenter + TensorFlow。建议单独安装到 ina_python 指定的虚拟环境。
