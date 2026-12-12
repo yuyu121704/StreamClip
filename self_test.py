@@ -1274,6 +1274,8 @@ def assert_clip_seek_with_ffmpeg(output_dir: Path, ffmpeg_path: str | None = Non
         settings.ffprobe_path = str(Path(ffmpeg_path).with_name("ffprobe.exe" if app.os.name == "nt" else "ffprobe"))
     renderer = app.FFmpeg(settings)
     renderer.ensure_tools()
+    # Compare two independent encodes frame for frame without parallel x264 rate control.
+    renderer._media_limits = lambda: (1, 1)
 
     def run(args):
         code, stdout, stderr = renderer._run([settings.ffmpeg_path, "-hide_banner", "-v", "error", "-nostdin", "-xerror", "-y", *args], 90)

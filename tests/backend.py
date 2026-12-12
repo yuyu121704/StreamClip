@@ -175,6 +175,7 @@ def run_self_test() -> None:
     assert decrypt_cookie(protected) == "SESSDATA=test; bili_jct=csrf"
     assert "SESSDATA\ttest" in cookie_to_netscape("SESSDATA=test; bili_jct=csrf")
     with tempfile.TemporaryDirectory(prefix="liveclip-config-secret-") as folder:
+        folder = str(Path(folder).resolve())
         config_path = Path(folder) / "config.json"
         secret_settings = Settings(base_dir=folder, bili_cookie="SESSDATA=private; bili_jct=csrf")
         secret_settings.render_font_name = "Arial"
