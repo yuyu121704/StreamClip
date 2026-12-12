@@ -4411,7 +4411,7 @@ def assert_qt_packaging() -> None:
     if not shell.is_file():
         shell = shutil.which("pwsh") or "pwsh"
     with tempfile.TemporaryDirectory(prefix="streamclip-packaging-") as folder:
-        root = Path(folder)
+        root = Path(folder).resolve()  # PowerShell expands Windows short paths in script arguments.
         project = root / "source project"
         project.mkdir()
         process_dir = root / "process cwd"
@@ -5734,6 +5734,26 @@ def assert_reference_rendering_with_ffmpeg(output_dir: Path) -> None:
         assert all(abs(a - b) <= 2 for a, b in zip(bounds, portrait_bounds[1], strict=False)), portrait_bounds
 
     source = output_dir / "source-720.mp4"
+    # Windows Server may lack the optional DengXian font. Check the error and
+    # custom-font rendering there; exact reference pixels require both original fonts.
+    if not (Path(os.environ["WINDIR"]) / "Fonts/Dengb.ttf").is_file():
+        cover = output_dir / "custom-font.png"
+        title = "主动回消息\n简直纯纯暗恋"
+        try:
+            renderer.thumbnail(source, cover, 0, title)
+        except RuntimeError as exc:
+            assert "Dengb.ttf" in str(exc) and not cover.exists()
+        else:
+            raise AssertionError("Missing reference font silently substituted")
+        settings.render_font_path = str(renderer._configured_font_file())
+        renderer.thumbnail(source, cover, 0, title)
+        with Image.open(cover) as image:
+            assert image.size == (1280, 720)
+            header, hook = white(image).getbbox(), yellow(image).getbbox()
+            assert header and hook and header[3] < hook[1], (header, hook)
+        print("Dengb.ttf unavailable: verified error and custom font; reference pixels require a desktop installation.")
+        return
+
     # Measured from three public covers, not from the implementation.
     # One pixel allows FreeType/Pillow rasterization updates, not a substitute typeface.
     for name, title, expected_header, expected_hook in (

@@ -1,6 +1,7 @@
 """Offline checks for Windows credential protection and legacy migration."""
 
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
@@ -76,7 +77,19 @@ def run():
             subprocess.run(["icacls.exe", str(active), "/save", str(acl_file)], check=True, capture_output=True)
             user = subprocess.check_output(["whoami.exe", "/user", "/fo", "csv", "/nh"])
             sid = re.search(rb"S-1-(?:\d+-)*\d+", user).group().decode()
-            assert acl_file.read_bytes().decode("utf-16-le").splitlines()[-1] == f"D:P(A;;FA;;;{sid})"
+            acl = acl_file.read_bytes().decode("utf-16-le").splitlines()[-1]
+            owner = re.fullmatch(r"D:P\(A;;FA;;;([^;)]+)\)", acl)
+            assert owner, acl
+            # icacls can abbreviate a well-known SID (e.g. LA). Compare the actual Windows identities.
+            actual, expected = ctypes.c_void_p(), ctypes.c_void_p()
+            advapi = ctypes.windll.advapi32
+            try:
+                assert advapi.ConvertStringSidToSidW(owner[1], ctypes.byref(actual))
+                assert advapi.ConvertStringSidToSidW(sid, ctypes.byref(expected))
+                assert advapi.EqualSid(actual, expected), "Cookie access granted to a different user"
+            finally:
+                ctypes.windll.kernel32.LocalFree(actual)
+                ctypes.windll.kernel32.LocalFree(expected)
         assert not active.exists() and list(scratch.iterdir()) == [keep]
         if not getattr(sys, "frozen", False):
             crash = (cleanup + "\nwith app.ReplayDownloader(app.Settings(base_dir=sys.argv[1]))._cookie_file('SESSDATA=offline') as f:"
