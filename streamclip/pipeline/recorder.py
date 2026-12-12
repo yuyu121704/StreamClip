@@ -563,8 +563,13 @@ class RecorderService(RecordingAnalysis, ClipJobs, UploadJobs):
                         thumbnail = other.parent / cover
                         if references_output(thumbnail):
                             raise ValueError(f"文件仍被其他切片或录播使用，未删除：{thumbnail.name}")
+                # A custom clip name can make its .srt collide with an implicit recording subtitle.
+                check_subtitles = any(path.name.casefold().endswith("transcript.srt") for path in files)
                 for record in conn.execute("SELECT path,transcript_path,danmaku_path,recap_path,publish_package_path FROM recordings"):
-                    parent = Path(record["path"]).parent
+                    video = Path(record["path"])
+                    parent = video.parent
+                    if check_subtitles and video.name and references_output(recording_sidecar(video, ".transcript.srt")):
+                        raise ValueError("字幕仍被其他录播使用，未删除。")
                     for value in record:
                         if value and references_output(parent / value):
                             raise ValueError(f"文件仍被其他切片或录播使用，未删除：{Path(value).name}")
@@ -694,7 +699,9 @@ class RecorderService(RecordingAnalysis, ClipJobs, UploadJobs):
                     stem = source.stem.casefold()
                     base = re.sub(r"\.part[0-9]+$", "", stem) if other["source_type"] == "live" else stem
                     stems = possible_stems(source.parent)
-                    if stem in stems or base in stems or (other["source_type"] == "live" and base in log_stems):
+                    # Managed sidecars (e.g. transcript.srt) omit the source video's stem.
+                    managed = stems and source.name.startswith("source.") and recording_files.MARKER in directory_entries(source.parent)
+                    if managed or stem in stems or base in stems or (other["source_type"] == "live" and base in log_stems):
                         reject_shared(files_for(dict(other)))
                     for value in tuple(other)[2:6]:
                         if value:

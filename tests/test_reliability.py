@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 import app
+from streamclip import recording_files
 from streamclip.ui.qt.bridge import _instance_lock, recording_detail
 
 
@@ -26,6 +27,33 @@ def service(tmp_path):
     finally:
         worker.stop()
         db.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["recording", "clip"])
+def test_shared_implicit_recording_subtitles(service, tmp_path, kind):
+    db = service.db
+    rid = db.create_recording("1", "managed", "managed", "", app.now_text())
+    folder = recording_files.allocate(tmp_path, db.get_recording(rid))
+    source, subtitles = folder / "source.mp4", folder / "transcript.srt"
+    source.write_bytes(b"video")
+    subtitles.write_bytes(b"subtitles")
+    db.finish_recording(rid, "complete", str(source), app.now_text(), 10)
+    if kind == "recording":
+        other = tmp_path / "other.mp4"
+        oid = db.create_recording("1", "other", "other", str(other), app.now_text(), source_type="local")
+        db.finish_recording(oid, "complete", str(other), app.now_text(), 10)
+        db.update_recording_analysis(oid, str(subtitles), "", [])
+        delete = service.delete_recording
+    else:
+        other = folder / "transcript.mp4"
+        oid = db.create_clip(rid, "custom", 0, 2, str(other))
+        db.set_clip_status(oid, "complete")
+        delete = service.delete_clip
+    other.write_bytes(b"other")
+    with pytest.raises(ValueError, match="仍被"):
+        delete(oid)
+    assert other.is_file() and subtitles.read_bytes() == b"subtitles"
 
 
 @pytest.mark.unit

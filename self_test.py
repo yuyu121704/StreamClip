@@ -3083,7 +3083,7 @@ def assert_recording_deletion() -> None:
             db.finish_recording(shared, "complete", str(other), app.now_text(), 30)
             original_unlink = Path.unlink
             def fail_video(path, *args, **kwargs):
-                if path == source:
+                if path.samefile(source):
                     raise PermissionError("locked")
                 return original_unlink(path, *args, **kwargs)
             with patch.object(Path, "unlink", fail_video):
@@ -3374,7 +3374,7 @@ def assert_batch_cleanup() -> None:
             original_unlink = Path.unlink
 
             def unlink(path, *args, **kwargs):
-                if path == records[0][1]:
+                if path.samefile(records[0][1]):
                     raise PermissionError("test file in use")
                 return original_unlink(path, *args, **kwargs)
 
