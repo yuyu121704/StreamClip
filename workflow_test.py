@@ -338,11 +338,14 @@ def run() -> None:
             retry_client = app.LLMClient(app.replace(settings, llm_model="retry-check"))
             def unavailable(request, **_kwargs):
                 raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, io.BytesIO(b'{"error":"temporary"}'))
-            with patch.object(app.urllib.request, "urlopen", side_effect=unavailable) as request, patch.object(app.time, "sleep"):
+            with patch.object(app.urllib.request, "urlopen", side_effect=unavailable) as request, patch("streamclip.llm.client.time") as clock:
+                # Advance the retry deadline with each simulated sleep instead of busy-waiting.
+                clock.monotonic.side_effect = lambda: sum(call.args[0] for call in clock.sleep.call_args_list)
                 try:
                     retry_client._generate([{"role": "user", "content": "check"}], "", [])
                 except RuntimeError as exc:
                     assert "503" in str(exc) and request.call_count == 3
+                    assert clock.monotonic() == 30
                 else:
                     raise AssertionError("persistent 503 was accepted")
         finally:
